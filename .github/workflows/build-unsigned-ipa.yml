@@ -48,8 +48,9 @@ jobs:
 
       - name: Verify Live Activity module is included in Pods
         run: |
-          pod_project="ios/Pods/Pods.xcodeproj/project.pbxproj"
-          if [[ ! -f "$pod_project" ]]; then
+          pod_project="ios/Pods/Pods.xcodeproj"
+          pod_project_file="$pod_project/project.pbxproj"
+          if [[ ! -f "$pod_project_file" ]]; then
             echo "::error::CocoaPods did not generate its Xcode project."
             exit 1
           fi
@@ -57,7 +58,7 @@ jobs:
             echo "::error::LiveActivityModule.swift is missing from the local Expo module."
             exit 1
           fi
-          if ! grep -Fq 'LiveActivityModule.swift in Sources' "$pod_project"; then
+          if ! grep -Fq 'LiveActivityModule.swift in Sources' "$pod_project_file"; then
             echo "::error::LiveActivityModule.swift is not in the SeibuBusLiveActivity Pod Sources build phase."
             exit 1
           fi
