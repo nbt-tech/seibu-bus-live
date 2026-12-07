@@ -38,11 +38,69 @@ jobs:
           fi
           npx expo prebuild --platform ios --clean
 
+      - name: Install CocoaPods dependencies
+        run: |
+          if [[ ! -f ios/Podfile ]]; then
+            echo "::error::Expo prebuild did not generate ios/Podfile."
+            exit 1
+          fi
+          pod install --project-directory=ios
+
       - name: Build unsigned Release app for iOS devices
         run: |
+          workspace="$(find ios -maxdepth 2 -type d -name '*.xcworkspace' -not -path '*/Pods/*' -print -quit)"
+          project="$(find ios -maxdepth 2 -type d -name '*.xcodeproj' -not -path '*/Pods/*' -print -quit)"
+
+          if [[ -n "$workspace" ]]; then
+            container_args=(-workspace "$workspace")
+            echo "Building workspace: $workspace"
+          elif [[ -n "$project" ]]; then
+            container_args=(-project "$project")
+            echo "::warning::No Xcode workspace found; falling back to project: $project"
+          else
+            echo "::error::No .xcworkspace or .xcodeproj was generated under ios/."
+            exit 1
+          fi
+
+          schemes_json="$(xcodebuild -list -json "${container_args[@]}")"
+          scheme="$(python3 -c '
+          import json, sys
+
+          data = json.load(sys.stdin)
+          details = next(
+              (value for value in data.values()
+               if isinstance(value, dict) and isinstance(value.get("schemes"), list)),
+              {},
+          )
+          schemes = details.get("schemes", [])
+          preferred = next(
+              (
+                  item for item in schemes
+                  if "".join(char for char in item.casefold() if char.isalnum())
+                  == "seibubuslive"
+              ),
+              None,
+          )
+          if not schemes:
+              sys.exit("No Xcode schemes were found in the generated project.")
+          app_scheme = next(
+              (
+                  item for item in schemes
+                  if not any(word in item.casefold() for word in ("activity", "widget", "extension"))
+              ),
+              None,
+          )
+          print(preferred or app_scheme or schemes[0])
+          ' <<< "$schemes_json")"
+          if [[ -z "$scheme" ]]; then
+            echo "::error::Could not determine an Xcode scheme."
+            exit 1
+          fi
+          echo "Building scheme: $scheme"
+
           xcodebuild \
-            -workspace ios/seibu-bus-live.xcworkspace \
-            -scheme seibu-bus-live \
+            "${container_args[@]}" \
+            -scheme "$scheme" \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
