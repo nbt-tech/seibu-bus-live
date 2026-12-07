@@ -151,3 +151,15 @@ export async function getBusTimetables(
   timetableRequests.set(cacheKey, request);
   return request;
 }
+
+export async function getBusTimetablesForStops(
+  stopIds: string[],
+  calendar: OdptCalendar,
+): Promise<BusTimetable[]> {
+  const records = await Promise.all(
+    [...new Set(stopIds)].map((stopId) => getBusTimetables(stopId, calendar)),
+  );
+  const uniqueRecords = new Map<string, BusTimetable>();
+  records.flat().forEach((record) => uniqueRecords.set(record['@id'], record));
+  return [...uniqueRecords.values()];
+}

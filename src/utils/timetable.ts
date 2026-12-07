@@ -1,10 +1,29 @@
 import type { BusTimetable } from '../services/odpt';
-import type { OdptCalendar, OdptReference } from '../types/odpt';
+import type {
+  OdptBusTimetableObject,
+  OdptCalendar,
+  OdptReference,
+} from '../types/odpt';
 
 export interface Departure {
   departure: Date;
   timetable: BusTimetable;
+  timetableObject: OdptBusTimetableObject;
 }
+
+export interface TimetableChoice {
+  key: string;
+  destination: string;
+  route: string;
+  direction: string;
+  label: string;
+}
+
+export const CALENDAR_OPTIONS: { calendar: OdptCalendar; label: string }[] = [
+  { calendar: 'odpt.Calendar:Weekday', label: '平日' },
+  { calendar: 'odpt.Calendar:Saturday', label: '土曜' },
+  { calendar: 'odpt.Calendar:Holiday', label: '休日' },
+];
 
 export function getCalendarForDate(date: Date): OdptCalendar {
   if (isJapanesePublicHoliday(date) || date.getDay() === 0) return 'odpt.Calendar:Holiday';
@@ -100,19 +119,25 @@ function referenceLabel(reference: OdptReference | undefined) {
   );
 }
 
-export function getTimetableDestination(timetable: BusTimetable) {
-  const firstWithDestination = timetable['odpt:busTimetableObject']?.find(
-    (item) => item['odpt:destinationSign'],
-  );
+export function getTimetableDestination(
+  timetable: BusTimetable,
+  timetableObject?: OdptBusTimetableObject,
+) {
   return (
-    referenceLabel(firstWithDestination?.['odpt:destinationSign']) ||
-    timetable['odpt:busDirection'] ||
+    referenceLabel(timetableObject?.['odpt:destinationSign']) ||
+    referenceLabel(
+      timetable['odpt:busTimetableObject']?.find((item) => item['odpt:destinationSign'])
+        ?.['odpt:destinationSign'],
+    ) ||
     '行き先情報なし'
   );
 }
 
-export function getTimetableRoute(timetable: BusTimetable) {
-  const firstObject = timetable['odpt:busTimetableObject']?.[0];
+export function getTimetableRoute(
+  timetable: BusTimetable,
+  timetableObject?: OdptBusTimetableObject,
+) {
+  const firstObject = timetableObject || timetable['odpt:busTimetableObject']?.[0];
   return (
     referenceLabel(timetable['odpt:busroutePattern']) ||
     referenceLabel(firstObject?.['odpt:busroutePattern']) ||
@@ -122,18 +147,86 @@ export function getTimetableRoute(timetable: BusTimetable) {
   );
 }
 
-function departureForTime(value: string, now: Date) {
+export function getTimetableDirection(timetable: BusTimetable) {
+  const value = timetable['odpt:busDirection'];
+  if (!value) return '方面情報なし';
+  if (value.endsWith(':Inbound')) return '上り';
+  if (value.endsWith(':Outbound')) return '下り';
+  return referenceLabel(value) || value;
+}
+
+export function getDepartureDestination(departure: Departure) {
+  return getTimetableDestination(departure.timetable, departure.timetableObject);
+}
+
+export function getDepartureRoute(departure: Departure) {
+  return getTimetableRoute(departure.timetable, departure.timetableObject);
+}
+
+export function getTimetableChoices(timetables: BusTimetable[]): TimetableChoice[] {
+  const choices = new Map<string, TimetableChoice>();
+  for (const timetable of timetables) {
+    const timetableObjects =
+      timetable['odpt:busTimetableObject']?.filter((item) => item['odpt:departureTime']) || [];
+    for (const timetableObject of timetableObjects) {
+      const destination = getTimetableDestination(timetable, timetableObject);
+      const route = getTimetableRoute(timetable, timetableObject);
+      const direction = getTimetableDirection(timetable);
+      const key = JSON.stringify([destination, route, direction]);
+      if (choices.has(key)) continue;
+      choices.set(key, {
+        key,
+        destination,
+        route,
+        direction,
+        label: [destination, route, direction === '方面情報なし' ? null : direction]
+          .filter(Boolean)
+          .join(' ・ '),
+      });
+    }
+  }
+  return [...choices.values()].sort((a, b) => a.label.localeCompare(b.label, 'ja'));
+}
+
+export function getDeparturesForChoice(
+  departures: Departure[],
+  choiceKey: string,
+): Departure[] {
+  if (choiceKey === 'all') return departures;
+  return departures.filter(
+    ({ timetable, timetableObject }) =>
+      JSON.stringify([
+        getTimetableDestination(timetable, timetableObject),
+        getTimetableRoute(timetable, timetableObject),
+        getTimetableDirection(timetable),
+      ]) === choiceKey,
+  );
+}
+
+function departureForTime(value: string, serviceDate: Date) {
   const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(value);
   if (!match) return null;
   const hour = Number(match[1]);
   const minute = Number(match[2]);
   const second = Number(match[3] || 0);
   if (minute > 59 || second > 59 || hour > 47) return null;
-  const departure = new Date(now);
+  const departure = new Date(serviceDate);
   departure.setHours(hour % 24, minute, second, 0);
   if (hour >= 24) departure.setDate(departure.getDate() + Math.floor(hour / 24));
-  if (departure.getTime() < now.getTime()) return null;
   return departure;
+}
+
+function collectDepartures(timetables: BusTimetable[], serviceDate: Date) {
+  const departures: Departure[] = [];
+  for (const timetable of timetables) {
+    for (const entry of timetable['odpt:busTimetableObject'] || []) {
+      const value = entry['odpt:departureTime'];
+      if (!value) continue;
+      const departure = departureForTime(value, serviceDate);
+      if (departure) departures.push({ departure, timetable, timetableObject: entry });
+    }
+  }
+  return departures.sort((a, b) => a.departure.getTime() - b.departure.getTime());
 }
 
 export function getNextDepartures(
@@ -141,14 +234,14 @@ export function getNextDepartures(
   now: Date,
   limit = 4,
 ): Departure[] {
-  const departures: Departure[] = [];
-  for (const timetable of timetables) {
-    for (const entry of timetable['odpt:busTimetableObject'] || []) {
-      const value = entry['odpt:departureTime'];
-      if (!value) continue;
-      const departure = departureForTime(value, now);
-      if (departure) departures.push({ departure, timetable });
-    }
-  }
-  return departures.sort((a, b) => a.departure.getTime() - b.departure.getTime()).slice(0, limit);
+  return collectDepartures(timetables, now)
+    .filter(({ departure }) => departure.getTime() >= now.getTime())
+    .slice(0, limit);
+}
+
+export function getTimetableDepartures(
+  timetables: BusTimetable[],
+  serviceDate: Date,
+): Departure[] {
+  return collectDepartures(timetables, serviceDate);
 }

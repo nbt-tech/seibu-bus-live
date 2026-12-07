@@ -11,25 +11,32 @@ import {
   Pressable,
   RefreshControl,
   SafeAreaView,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
 import {
-  getBusTimetables,
+  getBusTimetablesForStops,
   getBusStops,
   type BusStop,
   type BusTimetable,
 } from './src/services/odpt';
 import {
+  CALENDAR_OPTIONS,
   getCalendarForDate,
-  getNextDepartures,
-  getTimetableDestination,
-  getTimetableRoute,
+  getDepartureDestination,
+  getDepartureRoute,
+  getDeparturesForChoice,
+  getTimetableChoices,
+  getTimetableDepartures,
+  getTimetableDirection,
   type Departure,
 } from './src/utils/timetable';
 import { distanceInMeters } from './src/utils/distance';
+import { groupBusStops, type BusStopGroup } from './src/utils/busStops';
+import type { OdptCalendar } from './src/types/odpt';
 import * as LiveActivity from './modules/live-activity';
 
 const FAVORITES_KEY = '@seibu-bus-live/favorites';
@@ -48,7 +55,7 @@ const COLORS = {
 
 type Coordinates = { latitude: number; longitude: number };
 
-function stopName(stop: BusStop) {
+function stopName(stop: Pick<BusStop, 'name'>) {
   return stop.name || '名称不明のバス停';
 }
 
@@ -64,23 +71,21 @@ function formatCountdown(milliseconds: number) {
   return `${minutes}分${String(seconds % 60).padStart(2, '0')}秒`;
 }
 
-function getServiceLabel(date: Date) {
-  const calendar = getCalendarForDate(date);
-  if (calendar === 'odpt.Calendar:Saturday') return '土曜ダイヤ';
-  if (calendar === 'odpt.Calendar:Holiday') return '休日ダイヤ';
-  return '平日ダイヤ';
-}
-
 export default function App() {
   const [stops, setStops] = useState<BusStop[]>([]);
   const [favorites, setFavorites] = useState<string[]>([]);
   const [location, setLocation] = useState<Coordinates | null>(null);
-  const [locationMessage, setLocationMessage] = useState('現在地を確認しています');
+  const [locationMessage, setLocationMessage] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [loadingStops, setLoadingStops] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [selectedStop, setSelectedStop] = useState<BusStop | null>(null);
+  const [selectedStop, setSelectedStop] = useState<BusStopGroup | null>(null);
+  const [selectedCalendar, setSelectedCalendar] = useState<OdptCalendar>(() =>
+    getCalendarForDate(new Date()),
+  );
+  const [selectedRouteKey, setSelectedRouteKey] = useState('all');
+  const [selectedView, setSelectedView] = useState<'next' | 'timetable'>('next');
   const [timetables, setTimetables] = useState<BusTimetable[]>([]);
   const [loadingTimetable, setLoadingTimetable] = useState(false);
   const [timetableError, setTimetableError] = useState<string | null>(null);
@@ -132,7 +137,7 @@ export default function App() {
           latitude: current.coords.latitude,
           longitude: current.coords.longitude,
         });
-        setLocationMessage('現在地から近い順に表示中');
+        setLocationMessage(null);
       } catch {
         if (active) setLocationMessage('現在地を取得できません。検索でバス停を探せます。');
       }
@@ -157,7 +162,8 @@ export default function App() {
     let active = true;
     setLoadingTimetable(true);
     setTimetableError(null);
-    void getBusTimetables(selectedStop.id, serviceCalendar)
+    setTimetables([]);
+    void getBusTimetablesForStops(selectedStop.poleIds, selectedCalendar)
       .then((items) => {
         if (active) setTimetables(items);
       })
@@ -174,18 +180,25 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [selectedStop, serviceCalendar]);
+  }, [selectedStop, selectedCalendar]);
 
-  const stopById = useMemo(() => new Map(stops.map((stop) => [stop.id, stop])), [stops]);
+  const stopGroups = useMemo(() => groupBusStops(stops), [stops]);
   const favoriteStops = useMemo(
-    () => favorites.map((id) => stopById.get(id)).filter((stop): stop is BusStop => Boolean(stop)),
-    [favorites, stopById],
+    () =>
+      stopGroups
+        .filter((group) => group.poleIds.some((id) => favorites.includes(id)))
+        .sort(
+          (a, b) =>
+            favorites.findIndex((id) => a.poleIds.includes(id)) -
+            favorites.findIndex((id) => b.poleIds.includes(id)),
+        ),
+    [favorites, stopGroups],
   );
   const orderedStops = useMemo(() => {
     const normalizedQuery = search.trim().toLocaleLowerCase();
-    const matching = stops.filter((stop) => {
+    const matching = stopGroups.filter((stop) => {
       if (!normalizedQuery) return true;
-      return `${stop.name} ${stop.kana} ${stop.id}`
+      return `${stop.name} ${stop.kana} ${stop.poleIds.join(' ')}`
         .toLocaleLowerCase()
         .includes(normalizedQuery);
     });
@@ -193,30 +206,56 @@ export default function App() {
     return matching
       .map((stop) => ({
         stop,
-        distance: distanceInMeters(location, {
-          latitude: stop.latitude,
-          longitude: stop.longitude,
-        }),
+        distance: Math.min(
+          ...stop.poles.map((pole) =>
+            distanceInMeters(location, {
+              latitude: pole.latitude,
+              longitude: pole.longitude,
+            }),
+          ),
+        ),
       }))
       .sort((a, b) => a.distance - b.distance)
       .map(({ stop }) => stop);
-  }, [location, search, stops]);
+  }, [location, search, stopGroups]);
 
-  const departures = useMemo(
-    () => (selectedStop ? getNextDepartures(timetables, now, 4) : []),
-    [now, selectedStop, timetables],
+  const timetableChoices = useMemo(() => getTimetableChoices(timetables), [timetables]);
+  const serviceYear = now.getFullYear();
+  const serviceMonth = now.getMonth();
+  const serviceDay = now.getDate();
+  const serviceDate = useMemo(
+    () => new Date(serviceYear, serviceMonth, serviceDay),
+    [serviceDay, serviceMonth, serviceYear],
   );
-  const nextDeparture = departures[0];
+  const timetableDepartures = useMemo(
+    () => (selectedStop ? getTimetableDepartures(timetables, serviceDate) : []),
+    [selectedStop, serviceDate, timetables],
+  );
+  const filteredDepartures = useMemo(
+    () => getDeparturesForChoice(timetableDepartures, selectedRouteKey),
+    [selectedRouteKey, timetableDepartures],
+  );
+  const nextDepartures = useMemo(
+    () =>
+      filteredDepartures
+        .filter(({ departure }) => departure.getTime() >= now.getTime())
+        .slice(0, 4),
+    [filteredDepartures, now],
+  );
+  const departures = selectedView === 'timetable' ? filteredDepartures : nextDepartures;
+  const nextDeparture = nextDepartures[0];
+  const isCurrentCalendar = selectedCalendar === serviceCalendar;
 
   const refresh = useCallback(() => {
     setRefreshing(true);
     void loadStops(true);
   }, [loadStops]);
 
-  const toggleFavorite = useCallback(async (stop: BusStop) => {
+  const toggleFavorite = useCallback(async (stop: BusStopGroup) => {
     setFavorites((current) => {
-      const next = current.includes(stop.id)
-        ? current.filter((id) => id !== stop.id)
+      const isFavorite = stop.poleIds.some((id) => current.includes(id));
+      const next = isFavorite
+        ? current.filter((id) => !stop.poleIds.includes(id))
         : [stop.id, ...current];
       void AsyncStorage.setItem(FAVORITES_KEY, JSON.stringify(next)).catch((error: unknown) => {
         Alert.alert('保存できませんでした', 'お気に入りを端末に保存できませんでした。');
@@ -226,7 +265,10 @@ export default function App() {
     });
   }, []);
 
-  const showStop = useCallback((stop: BusStop) => {
+  const showStop = useCallback((stop: BusStopGroup) => {
+    setSelectedCalendar(getCalendarForDate(new Date()));
+    setSelectedRouteKey('all');
+    setSelectedView('next');
     setSelectedStop(stop);
   }, []);
 
@@ -235,8 +277,8 @@ export default function App() {
     try {
       await LiveActivity.startOrUpdate({
         stopName: stopName(selectedStop),
-        destination: getTimetableDestination(nextDeparture.timetable),
-        routeName: getTimetableRoute(nextDeparture.timetable),
+        destination: getDepartureDestination(nextDeparture),
+        routeName: getDepartureRoute(nextDeparture),
         departureTimestamp: nextDeparture.departure.getTime(),
       });
       setLiveActivityActive(true);
@@ -261,11 +303,18 @@ export default function App() {
   }, []);
 
   const renderStop = useCallback(
-    ({ item }: { item: BusStop }) => {
-      const isFavorite = favorites.includes(item.id);
-      const distance =
-        location &&
-        distanceInMeters(location, { latitude: item.latitude, longitude: item.longitude });
+    ({ item }: { item: BusStopGroup }) => {
+      const isFavorite = item.poleIds.some((id) => favorites.includes(id));
+      const distance = location
+        ? Math.min(
+            ...item.poles.map((pole) =>
+              distanceInMeters(location, {
+                latitude: pole.latitude,
+                longitude: pole.longitude,
+              }),
+            ),
+          )
+        : null;
       return (
         <Pressable
           accessibilityRole="button"
@@ -309,20 +358,10 @@ export default function App() {
         </View>
         <View>
           <Text style={styles.brandEyebrow}>SEIBU BUS</Text>
-          <Text style={styles.brandTitle}>バス、あと何分？</Text>
-        </View>
-        <View style={styles.liveBadge}>
-          <View style={styles.liveDot} />
-          <Text style={styles.liveBadgeText}>LIVE</Text>
+          <Text style={styles.brandTitle}>バス停を探す</Text>
         </View>
       </View>
 
-      <View style={styles.hero}>
-        <Text style={styles.heroEyebrow}>YOUR NEXT RIDE</Text>
-        <Text style={styles.heroTitle}>いつものバス停、{'\n'}すぐ見つかる。</Text>
-        <Text style={styles.heroCaption}>{locationMessage}</Text>
-        <View style={styles.heroDecoration} />
-      </View>
       {loadError && stops.length > 0 && (
         <View style={styles.refreshError}>
           <Text style={styles.refreshErrorText}>{loadError}</Text>
@@ -335,7 +374,6 @@ export default function App() {
       <View style={styles.sectionHeader}>
         <View>
           <Text style={styles.sectionTitle}>お気に入り</Text>
-          <Text style={styles.sectionHint}>いつものバス停へすぐアクセス</Text>
         </View>
         <Text style={styles.sectionCount}>{favoriteStops.length} 件</Text>
       </View>
@@ -366,15 +404,6 @@ export default function App() {
         </View>
       )}
 
-      <View style={styles.sectionHeader}>
-        <View>
-          <Text style={styles.sectionTitle}>近くのバス停</Text>
-          <Text style={styles.sectionHint}>
-            {location ? '現在地から近い順' : '名前・よみがなで検索できます'}
-          </Text>
-        </View>
-        <Text style={styles.sectionCount}>{orderedStops.length} 件</Text>
-      </View>
       <View style={styles.searchBox}>
         <Text style={styles.searchIcon}>⌕</Text>
         <TextInput
@@ -391,6 +420,17 @@ export default function App() {
             <Text style={styles.clearSearch}>×</Text>
           </Pressable>
         )}
+      </View>
+      <View style={styles.sectionHeader}>
+        <View>
+          <Text style={styles.sectionTitle}>近くのバス停</Text>
+          <Text style={styles.sectionHint}>
+            {location
+              ? '現在地から近い順'
+              : locationMessage || '位置情報なしでも検索できます'}
+          </Text>
+        </View>
+        <Text style={styles.sectionCount}>{orderedStops.length} 件</Text>
       </View>
     </View>
   );
@@ -454,28 +494,157 @@ export default function App() {
           {selectedStop && (
             <FlatList
               data={departures}
-              keyExtractor={(item) => `${item.departure.toISOString()}-${item.timetable['@id']}`}
+              keyExtractor={(item, index) =>
+                `${item.departure.toISOString()}-${item.timetable['@id']}-${index}`
+              }
               contentContainerStyle={styles.detailContent}
               ListHeaderComponent={
                 <View>
                   <Text style={styles.detailStopName}>{stopName(selectedStop)}</Text>
-                  <View style={styles.serviceChip}>
-                    <Text style={styles.serviceChipText}>{getServiceLabel(now)}</Text>
-                  </View>
-                  <View style={styles.currentTimeCard}>
-                    <Text style={styles.currentTimeCaption}>現在時刻</Text>
-                    <Text style={styles.currentTime}>
-                      {now.toLocaleTimeString('ja-JP', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        second: '2-digit',
-                        hour12: false,
-                      })}
+                  {selectedStop.poleIds.length > 1 && (
+                    <Text style={styles.stopGroupHint}>
+                      {selectedStop.poleIds.length}か所の乗り場をまとめています
                     </Text>
+                  )}
+                  <View style={styles.calendarSelector}>
+                    {CALENDAR_OPTIONS.map((option) => {
+                      const selected = selectedCalendar === option.calendar;
+                      return (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ selected }}
+                          key={option.calendar}
+                          onPress={() => {
+                            setSelectedCalendar(option.calendar);
+                            setSelectedRouteKey('all');
+                          }}
+                          style={[
+                            styles.calendarButton,
+                            selected && styles.calendarButtonSelected,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.calendarButtonText,
+                              selected && styles.calendarButtonTextSelected,
+                            ]}
+                          >
+                            {option.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
                   </View>
+                  <Text style={styles.filterTitle}>行き先・系統・方面</Text>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.routeFilterRail}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: selectedRouteKey === 'all' }}
+                      onPress={() => setSelectedRouteKey('all')}
+                      style={[
+                        styles.routeFilterChip,
+                        selectedRouteKey === 'all' && styles.routeFilterChipSelected,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.routeFilterText,
+                          selectedRouteKey === 'all' && styles.routeFilterTextSelected,
+                        ]}
+                      >
+                        すべて
+                      </Text>
+                    </Pressable>
+                    {timetableChoices.map((choice) => {
+                      const selected = selectedRouteKey === choice.key;
+                      return (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ selected }}
+                          key={choice.key}
+                          onPress={() => setSelectedRouteKey(choice.key)}
+                          style={[
+                            styles.routeFilterChip,
+                            selected && styles.routeFilterChipSelected,
+                          ]}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.routeFilterText,
+                              selected && styles.routeFilterTextSelected,
+                            ]}
+                          >
+                            {choice.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                  <View style={styles.viewSelector}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: selectedView === 'next' }}
+                      onPress={() => setSelectedView('next')}
+                      style={[
+                        styles.viewSelectorButton,
+                        selectedView === 'next' && styles.viewSelectorButtonSelected,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.viewSelectorText,
+                          selectedView === 'next' && styles.viewSelectorTextSelected,
+                        ]}
+                      >
+                        次のバス
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: selectedView === 'timetable' }}
+                      onPress={() => setSelectedView('timetable')}
+                      style={[
+                        styles.viewSelectorButton,
+                        selectedView === 'timetable' && styles.viewSelectorButtonSelected,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.viewSelectorText,
+                          selectedView === 'timetable' && styles.viewSelectorTextSelected,
+                        ]}
+                      >
+                        時刻表だけ
+                      </Text>
+                    </Pressable>
+                  </View>
+                  {selectedView === 'next' && (
+                    <View style={styles.currentTimeCard}>
+                      <Text style={styles.currentTimeCaption}>現在時刻</Text>
+                      <Text style={styles.currentTime}>
+                        {now.toLocaleTimeString('ja-JP', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                          hour12: false,
+                        })}
+                      </Text>
+                    </View>
+                  )}
                   <View style={styles.departureHeader}>
-                    <Text style={styles.sectionTitle}>このあとのバス</Text>
-                    <Text style={styles.sectionHint}>発車時刻が近い順</Text>
+                    <Text style={styles.sectionTitle}>
+                      {selectedView === 'timetable' ? '時刻表' : 'このあとのバス'}
+                    </Text>
+                    <Text style={styles.sectionHint}>
+                      {selectedView === 'timetable'
+                        ? `${departures.length}便・発車時刻順`
+                        : '発車時刻が近い順'}
+                    </Text>
                   </View>
                   {loadingTimetable && (
                     <View style={styles.inlineLoading}>
@@ -499,42 +668,57 @@ export default function App() {
                   )}
                   {!loadingTimetable && !timetableError && departures.length === 0 && (
                     <View style={styles.noDepartures}>
-                      <Text style={styles.noDeparturesTitle}>本日の運行は終了しました</Text>
-                      <Text style={styles.stateText}>翌日の時刻表は日付が変わると表示されます</Text>
+                      <Text style={styles.noDeparturesTitle}>
+                        {selectedView === 'timetable'
+                          ? '時刻表が見つかりません'
+                          : 'この曜日区分の発車はありません'}
+                      </Text>
+                      <Text style={styles.stateText}>
+                        {selectedView === 'timetable'
+                          ? '曜日区分や方面を切り替えてご確認ください'
+                          : '時刻表だけの表示で本日の全便を確認できます'}
+                      </Text>
                     </View>
                   )}
                 </View>
               }
               renderItem={({ item, index }) => (
-                <DepartureRow departure={item} now={now} primary={index === 0} />
+                <DepartureRow
+                  departure={item}
+                  now={now}
+                  showCountdown={selectedView === 'next' && index === 0}
+                />
               )}
               ListFooterComponent={
-                <View style={styles.liveActions}>
-                  {Platform.OS === 'ios' && LiveActivity.isAvailable && (
-                    <>
-                      <Pressable
-                        disabled={!nextDeparture}
-                        onPress={() => void startOrUpdateLiveActivity()}
-                        style={({ pressed }) => [
-                          styles.liveStartButton,
-                          !nextDeparture && styles.buttonDisabled,
-                          pressed && styles.pressed,
-                        ]}
-                      >
-                        <Text style={styles.liveStartText}>
-                          {liveActivityActive
-                            ? '◉  ライブアクティビティを更新'
-                            : '◉  ライブアクティビティで表示'}
-                        </Text>
+                selectedView === 'next' && Platform.OS === 'ios' && LiveActivity.isAvailable ? (
+                  <View style={styles.liveActions}>
+                    <Pressable
+                      disabled={!nextDeparture || !isCurrentCalendar}
+                      onPress={() => void startOrUpdateLiveActivity()}
+                      style={({ pressed }) => [
+                        styles.liveStartButton,
+                        (!nextDeparture || !isCurrentCalendar) && styles.buttonDisabled,
+                        pressed && styles.pressed,
+                      ]}
+                    >
+                      <Text style={styles.liveStartText}>
+                        {liveActivityActive
+                          ? '◉  ライブアクティビティを更新'
+                          : '◉  ライブアクティビティで表示'}
+                      </Text>
+                    </Pressable>
+                    {!isCurrentCalendar && (
+                      <Text style={styles.liveUnavailableHint}>
+                        ライブアクティビティは本日の曜日区分で利用できます
+                      </Text>
+                    )}
+                    {liveActivityActive && (
+                      <Pressable onPress={() => void endLiveActivity()} style={styles.liveEndButton}>
+                        <Text style={styles.liveEndText}>ライブアクティビティを終了</Text>
                       </Pressable>
-                      {liveActivityActive && (
-                        <Pressable onPress={() => void endLiveActivity()} style={styles.liveEndButton}>
-                          <Text style={styles.liveEndText}>ライブアクティビティを終了</Text>
-                        </Pressable>
-                      )}
-                    </>
-                  )}
-                </View>
+                    )}
+                  </View>
+                ) : undefined
               }
             />
           )}
@@ -547,35 +731,47 @@ export default function App() {
 function DepartureRow({
   departure,
   now,
-  primary,
+  showCountdown,
 }: {
   departure: Departure;
   now: Date;
-  primary: boolean;
+  showCountdown: boolean;
 }) {
-  const destination = getTimetableDestination(departure.timetable);
-  const route = getTimetableRoute(departure.timetable);
+  const destination = getDepartureDestination(departure);
+  const route = getDepartureRoute(departure);
+  const direction = getTimetableDirection(departure.timetable);
+  const nextDay =
+    departure.departure.getFullYear() !== now.getFullYear() ||
+    departure.departure.getMonth() !== now.getMonth() ||
+    departure.departure.getDate() !== now.getDate();
   return (
-    <View style={[styles.departureCard, primary && styles.departureCardPrimary]}>
+    <View
+      style={[
+        styles.departureCard,
+        showCountdown && styles.departureCardPrimary,
+        !showCountdown && styles.departureCardTimetable,
+      ]}
+    >
       <View style={styles.departureTimeColumn}>
-        <Text style={[styles.departureTime, primary && styles.departureTimePrimary]}>
+        <Text style={[styles.departureTime, showCountdown && styles.departureTimePrimary]}>
+          {nextDay ? '翌 ' : ''}
           {departure.departure.toLocaleTimeString('ja-JP', {
             hour: '2-digit',
             minute: '2-digit',
             hour12: false,
           })}
         </Text>
-        {primary && <Text style={styles.nextLabel}>NEXT</Text>}
+        {showCountdown && <Text style={styles.nextLabel}>NEXT</Text>}
       </View>
       <View style={styles.departureDetails}>
         <Text numberOfLines={1} style={styles.destination}>
           {destination}
         </Text>
         <Text numberOfLines={1} style={styles.routeName}>
-          {route}
+          {[route, direction === '方面情報なし' ? null : direction].filter(Boolean).join(' ・ ')}
         </Text>
       </View>
-      {primary && (
+      {showCountdown && (
         <View style={styles.countdownChip}>
           <Text style={styles.countdown}>{formatCountdown(departure.departure.getTime() - now.getTime())}</Text>
         </View>
@@ -587,7 +783,7 @@ function DepartureRow({
 const styles = StyleSheet.create({
   safeArea: { flex: 1, backgroundColor: COLORS.paper },
   listContent: { paddingHorizontal: 20, paddingBottom: 36 },
-  brandRow: { flexDirection: 'row', alignItems: 'center', paddingTop: 16, paddingBottom: 20 },
+  brandRow: { flexDirection: 'row', alignItems: 'center', paddingTop: 8, paddingBottom: 15 },
   brandMark: {
     width: 42,
     height: 42,
@@ -599,44 +795,12 @@ const styles = StyleSheet.create({
   },
   brandMarkText: { color: COLORS.lime, fontSize: 24, fontWeight: '900' },
   brandEyebrow: { color: COLORS.green, fontSize: 10, fontWeight: '800', letterSpacing: 2 },
-  brandTitle: { color: COLORS.ink, fontSize: 16, fontWeight: '800', marginTop: 2 },
-  liveBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginLeft: 'auto',
-    backgroundColor: '#E5F0E7',
-    borderRadius: 20,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#38A56A', marginRight: 6 },
-  liveBadgeText: { color: COLORS.green, fontSize: 10, fontWeight: '800', letterSpacing: 1 },
-  hero: {
-    minHeight: 174,
-    overflow: 'hidden',
-    borderRadius: 24,
-    backgroundColor: COLORS.ink,
-    padding: 21,
-    marginBottom: 26,
-  },
-  heroEyebrow: { color: COLORS.lime, fontSize: 10, letterSpacing: 2.4, fontWeight: '800' },
-  heroTitle: { color: COLORS.white, fontSize: 25, lineHeight: 34, fontWeight: '800', marginTop: 10 },
-  heroCaption: { color: '#C4D1CB', fontSize: 12, marginTop: 10 },
-  heroDecoration: {
-    position: 'absolute',
-    width: 122,
-    height: 122,
-    borderRadius: 64,
-    right: -24,
-    bottom: -44,
-    borderWidth: 18,
-    borderColor: '#31574A',
-  },
+  brandTitle: { color: COLORS.ink, fontSize: 17, fontWeight: '800', marginTop: 2 },
   sectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 13 },
   sectionTitle: { color: COLORS.ink, fontSize: 18, fontWeight: '800' },
   sectionHint: { color: COLORS.muted, fontSize: 11, marginTop: 4 },
   sectionCount: { color: COLORS.green, fontSize: 12, fontWeight: '700' },
-  favoriteRail: { paddingBottom: 26, paddingRight: 4 },
+  favoriteRail: { paddingBottom: 16, paddingRight: 4 },
   favoriteCard: {
     width: 158,
     minHeight: 96,
@@ -659,7 +823,7 @@ const styles = StyleSheet.create({
     borderColor: COLORS.line,
     borderStyle: 'dashed',
     paddingHorizontal: 15,
-    marginBottom: 26,
+    marginBottom: 16,
   },
   favoriteEmptyStar: { color: '#C59642', fontSize: 24, marginRight: 10 },
   favoriteEmptyText: { color: COLORS.muted, fontSize: 12 },
@@ -743,15 +907,40 @@ const styles = StyleSheet.create({
   modalHeaderSpacer: { width: 35 },
   detailContent: { paddingHorizontal: 20, paddingBottom: 28 },
   detailStopName: { color: COLORS.ink, fontSize: 26, fontWeight: '900', marginTop: 8 },
-  serviceChip: {
-    alignSelf: 'flex-start',
-    borderRadius: 12,
-    backgroundColor: '#E6EFE5',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    marginTop: 10,
+  stopGroupHint: { color: COLORS.muted, fontSize: 11, marginTop: 5 },
+  calendarSelector: { flexDirection: 'row', marginTop: 18, backgroundColor: '#E9EEE7', borderRadius: 13, padding: 4 },
+  calendarButton: { flex: 1, alignItems: 'center', borderRadius: 10, paddingVertical: 9 },
+  calendarButtonSelected: { backgroundColor: COLORS.green },
+  calendarButtonText: { color: COLORS.muted, fontSize: 12, fontWeight: '700' },
+  calendarButtonTextSelected: { color: COLORS.white },
+  filterTitle: { color: COLORS.ink, fontSize: 12, fontWeight: '700', marginTop: 18, marginBottom: 8 },
+  routeFilterRail: { paddingRight: 8 },
+  routeFilterChip: {
+    maxWidth: 260,
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    backgroundColor: COLORS.white,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    marginRight: 7,
   },
-  serviceChipText: { color: COLORS.green, fontSize: 11, fontWeight: '700' },
+  routeFilterChipSelected: { borderColor: COLORS.green, backgroundColor: '#EAF2E9' },
+  routeFilterText: { color: COLORS.muted, fontSize: 11, fontWeight: '700' },
+  routeFilterTextSelected: { color: COLORS.green },
+  viewSelector: {
+    flexDirection: 'row',
+    backgroundColor: COLORS.white,
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    borderRadius: 14,
+    padding: 4,
+    marginTop: 17,
+  },
+  viewSelectorButton: { flex: 1, alignItems: 'center', borderRadius: 10, paddingVertical: 10 },
+  viewSelectorButtonSelected: { backgroundColor: COLORS.ink },
+  viewSelectorText: { color: COLORS.muted, fontSize: 12, fontWeight: '700' },
+  viewSelectorTextSelected: { color: COLORS.white },
   currentTimeCard: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -760,11 +949,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 17,
     paddingVertical: 15,
     borderRadius: 17,
-    marginTop: 19,
+    marginTop: 14,
   },
   currentTimeCaption: { color: '#C7D3CE', fontSize: 12 },
   currentTime: { color: COLORS.lime, fontSize: 20, fontWeight: '800', fontVariant: ['tabular-nums'] },
-  departureHeader: { marginTop: 26, marginBottom: 13 },
+  departureHeader: { marginTop: 20, marginBottom: 13 },
   inlineLoading: { alignItems: 'center', paddingVertical: 20 },
   errorBox: {
     borderRadius: 14,
@@ -795,6 +984,7 @@ const styles = StyleSheet.create({
     marginBottom: 9,
   },
   departureCardPrimary: { borderColor: '#A9C6AC', backgroundColor: '#F0F6EC' },
+  departureCardTimetable: { borderRadius: 12, borderColor: '#EDF0EB', paddingVertical: 11, marginBottom: 6 },
   departureTimeColumn: { width: 61 },
   departureTime: { color: COLORS.ink, fontSize: 17, fontWeight: '800', fontVariant: ['tabular-nums'] },
   departureTimePrimary: { color: COLORS.green, fontSize: 19 },
@@ -814,6 +1004,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
   },
   liveStartText: { color: COLORS.white, fontSize: 13, fontWeight: '800' },
+  liveUnavailableHint: { color: COLORS.muted, fontSize: 11, textAlign: 'center', marginTop: 8 },
   buttonDisabled: { opacity: 0.45 },
   liveEndButton: { alignItems: 'center', paddingVertical: 15 },
   liveEndText: { color: COLORS.red, fontSize: 12, fontWeight: '700' },
