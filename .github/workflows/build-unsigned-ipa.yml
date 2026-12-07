@@ -57,11 +57,20 @@ jobs:
             echo "::error::LiveActivityModule.swift is missing from the local Expo module."
             exit 1
           fi
-          if ! grep -Fq 'LiveActivityModule.swift' "$pod_project"; then
-            echo "::error::SeibuBusLiveActivity Pod does not compile LiveActivityModule.swift."
+          if ! grep -Fq 'LiveActivityModule.swift in Sources' "$pod_project"; then
+            echo "::error::LiveActivityModule.swift is not in the SeibuBusLiveActivity Pod Sources build phase."
             exit 1
           fi
-          echo "Verified LiveActivityModule.swift is included in the CocoaPods project."
+          pod_build_settings="$(xcodebuild -project "$pod_project" -target SeibuBusLiveActivity -configuration Release -showBuildSettings)"
+          if ! grep -Fq 'DEFINES_MODULE = YES' <<< "$pod_build_settings"; then
+            echo "::error::SeibuBusLiveActivity Pod does not define an importable Swift module."
+            exit 1
+          fi
+          if ! grep -Fq 'SWIFT_MODULE_NAME = SeibuBusLiveActivity' <<< "$pod_build_settings"; then
+            echo "::error::SeibuBusLiveActivity Pod has an unexpected Swift module name."
+            exit 1
+          fi
+          echo "Verified LiveActivityModule.swift is compiled into the importable SeibuBusLiveActivity module."
 
       - name: Build unsigned Release app for iOS devices
         run: |
