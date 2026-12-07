@@ -12,7 +12,7 @@ struct BusActivityAttributes: ActivityAttributes {
   var stopName: String
 }
 
-public class LiveActivityModule: Module {
+public final class LiveActivityModule: Module {
   public func definition() -> ModuleDefinition {
     Name("LiveActivity")
 

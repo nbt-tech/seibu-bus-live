@@ -46,6 +46,23 @@ jobs:
           fi
           pod install --project-directory=ios
 
+      - name: Verify Live Activity module is included in Pods
+        run: |
+          pod_project="ios/Pods/Pods.xcodeproj/project.pbxproj"
+          if [[ ! -f "$pod_project" ]]; then
+            echo "::error::CocoaPods did not generate its Xcode project."
+            exit 1
+          fi
+          if [[ ! -f modules/live-activity/ios/LiveActivityModule.swift ]]; then
+            echo "::error::LiveActivityModule.swift is missing from the local Expo module."
+            exit 1
+          fi
+          if ! grep -Fq 'LiveActivityModule.swift' "$pod_project"; then
+            echo "::error::SeibuBusLiveActivity Pod does not compile LiveActivityModule.swift."
+            exit 1
+          fi
+          echo "Verified LiveActivityModule.swift is included in the CocoaPods project."
+
       - name: Build unsigned Release app for iOS devices
         run: |
           workspace="$(find ios -maxdepth 2 -type d -name '*.xcworkspace' -not -path '*/Pods/*' -print -quit)"
