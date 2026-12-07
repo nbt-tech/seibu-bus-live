@@ -1,0 +1,80 @@
+name: Build unsigned iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-ipa:
+    name: Build unsigned iOS device app
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      EXPO_PUBLIC_ODPT_API_KEY: ${{ secrets.EXPO_PUBLIC_ODPT_API_KEY }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate iOS project
+        run: |
+          if [[ -z "$EXPO_PUBLIC_ODPT_API_KEY" ]]; then
+            echo "::error::Set the EXPO_PUBLIC_ODPT_API_KEY repository secret."
+            exit 1
+          fi
+          npx expo prebuild --platform ios --clean
+
+      - name: Build unsigned Release app for iOS devices
+        run: |
+          xcodebuild \
+            -workspace ios/seibu-bus-live.xcworkspace \
+            -scheme seibu-bus-live \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package app as unsigned IPA
+        run: |
+          app_products="ios/build/DerivedData/Build/Products/Release-iphoneos"
+          app_path="$(find "$app_products" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          if [[ -z "$app_path" ]]; then
+            echo "::error::No iOS app bundle was produced in $app_products."
+            exit 1
+          fi
+
+          staging_dir="$(mktemp -d)"
+          mkdir -p "$staging_dir/Payload"
+          ditto "$app_path" "$staging_dir/Payload/$(basename "$app_path")"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$staging_dir/Payload" \
+            "$GITHUB_WORKSPACE/seibu-bus-live-unsigned.ipa"
+
+          unzip -Z1 "$GITHUB_WORKSPACE/seibu-bus-live-unsigned.ipa" \
+            | grep -Eq '^Payload/[^/]+\.app/Info\.plist$'
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: seibu-bus-live-unsigned-ipa
+          path: seibu-bus-live-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
