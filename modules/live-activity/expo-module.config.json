@@ -1,0 +1,8 @@
+{
+  "platforms": ["apple"],
+  "apple": {
+    "modules": ["LiveActivityModule"],
+    "podspecPath": "./ios/SeibuBusLiveActivity.podspec",
+    "swiftModuleName": "SeibuBusLiveActivity"
+  }
+}
