@@ -11,6 +11,9 @@ Pod::Spec.new do |s|
   s.ios.deployment_target = '16.2'
   s.swift_version  = '5.9'
   s.source_files   = 'LiveActivityModule.swift'
-  s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES' }
+  s.pod_target_xcconfig = {
+    'DEFINES_MODULE' => 'YES',
+    'PRODUCT_MODULE_NAME' => 'SeibuBusLiveActivity'
+  }
   s.dependency 'ExpoModulesCore'
 end

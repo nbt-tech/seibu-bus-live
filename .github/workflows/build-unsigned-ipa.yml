@@ -67,8 +67,14 @@ jobs:
             echo "::error::SeibuBusLiveActivity Pod does not define an importable Swift module."
             exit 1
           fi
-          if ! grep -Fq 'SWIFT_MODULE_NAME = SeibuBusLiveActivity' <<< "$pod_build_settings"; then
-            echo "::error::SeibuBusLiveActivity Pod has an unexpected Swift module name."
+          expected_module_name="$(node -p "require('./modules/live-activity/expo-module.config.json').apple.swiftModuleName")"
+          module_name="$(awk -F ' = ' '/^[[:space:]]*PRODUCT_MODULE_NAME = / { print $2; exit }' <<< "$pod_build_settings")"
+          if [[ -z "$module_name" ]]; then
+            module_name="$(awk -F ' = ' '/^[[:space:]]*SWIFT_MODULE_NAME = / { print $2; exit }' <<< "$pod_build_settings")"
+          fi
+          echo "Expected Swift module: $expected_module_name; Xcode PRODUCT_MODULE_NAME: ${module_name:-<not set>}"
+          if [[ "$module_name" != "$expected_module_name" ]]; then
+            echo "::error::CocoaPods module name '${module_name:-<not set>}' does not match Expo autolinking module '$expected_module_name'."
             exit 1
           fi
           echo "Verified LiveActivityModule.swift is compiled into the importable SeibuBusLiveActivity module."
