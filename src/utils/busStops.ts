@@ -14,37 +14,48 @@ export interface BusStopGroup {
   poles: BusStop[];
 }
 
+interface StopGroupAccumulator {
+  poles: BusStop[];
+  latitudeSum: number;
+  longitudeSum: number;
+}
+
 export function groupBusStops(stops: BusStop[]): BusStopGroup[] {
-  const groupsByName = new Map<string, BusStop[][]>();
+  const groupsByName = new Map<string, StopGroupAccumulator[]>();
 
   for (const stop of stops) {
     const nameKey = stop.name.normalize('NFKC').trim().replace(/\s+/g, '') || stop.id;
     const groups = groupsByName.get(nameKey) ?? [];
     const matchingGroup = groups.find((group) => {
-      const center = group.reduce(
-        (point, pole) => ({
-          latitude: point.latitude + pole.latitude / group.length,
-          longitude: point.longitude + pole.longitude / group.length,
-        }),
-        { latitude: 0, longitude: 0 },
-      );
       return (
-        distanceInMeters(center, { latitude: stop.latitude, longitude: stop.longitude }) <=
+        distanceInMeters(
+          {
+            latitude: group.latitudeSum / group.poles.length,
+            longitude: group.longitudeSum / group.poles.length,
+          },
+          { latitude: stop.latitude, longitude: stop.longitude },
+        ) <=
         SAME_STOP_RADIUS_METERS
       );
     });
 
     if (matchingGroup) {
-      matchingGroup.push(stop);
+      matchingGroup.poles.push(stop);
+      matchingGroup.latitudeSum += stop.latitude;
+      matchingGroup.longitudeSum += stop.longitude;
     } else {
-      groups.push([stop]);
+      groups.push({
+        poles: [stop],
+        latitudeSum: stop.latitude,
+        longitudeSum: stop.longitude,
+      });
       groupsByName.set(nameKey, groups);
     }
   }
 
   return [...groupsByName.values()]
     .flat()
-    .map((poles) => {
+    .map(({ poles }) => {
       const sortedPoles = [...poles].sort((a, b) => a.id.localeCompare(b.id));
       return {
         id: sortedPoles[0].id,

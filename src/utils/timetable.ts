@@ -263,8 +263,9 @@ export function getTimetableChoices(
 ): TimetableChoice[] {
   const choices = new Map<string, TimetableChoice>();
   const stopIdSet = new Set(stopIds);
+  const selectedStopNames = getSelectedStopNames(stopIds, stopNames);
   for (const timetable of timetables) {
-    if (endsAtSelectedStop(timetable, stopIdSet, stopNames)) continue;
+    if (endsAtSelectedStop(timetable, stopIdSet, selectedStopNames)) continue;
     const timetableObjects =
       timetable['odpt:busTimetableObject']?.filter(
         (item) =>
@@ -447,8 +448,9 @@ function collectDepartures(
 ) {
   const departures: Departure[] = [];
   const stopIdSet = new Set(stopIds);
+  const selectedStopNames = getSelectedStopNames(stopIds, stopNames);
   for (const timetable of timetables) {
-    if (endsAtSelectedStop(timetable, stopIdSet, stopNames)) continue;
+    if (endsAtSelectedStop(timetable, stopIdSet, selectedStopNames)) continue;
     for (const entry of timetable['odpt:busTimetableObject'] || []) {
       if (
         stopIdSet.size > 0 &&
@@ -468,7 +470,7 @@ function collectDepartures(
 function endsAtSelectedStop(
   timetable: BusTimetable,
   stopIds: ReadonlySet<string>,
-  stopNames: ReadonlyMap<string, string>,
+  selectedStopNames: ReadonlySet<string>,
 ) {
   if (stopIds.size === 0) return false;
   const terminalStopId = referenceId(
@@ -476,17 +478,23 @@ function endsAtSelectedStop(
   );
   if (terminalStopId) return stopIds.has(terminalStopId);
 
-  const selectedStopNames = new Set(
-    [...stopIds]
-      .map((stopId) => stopNames.get(stopId))
-      .filter((name): name is string => Boolean(name))
-      .map(normalizeDestination),
-  );
   return selectedStopNames.has(normalizeDestination(getTimetableDestination(timetable)));
 }
 
 function normalizeDestination(value: string) {
   return value.normalize('NFKC').replace(/\s+/g, '').trim();
+}
+
+function getSelectedStopNames(
+  stopIds: readonly string[],
+  stopNames: ReadonlyMap<string, string>,
+) {
+  return new Set(
+    stopIds
+      .map((stopId) => stopNames.get(stopId))
+      .filter((name): name is string => Boolean(name))
+      .map(normalizeDestination),
+  );
 }
 
 function serviceTimeSeconds(value: string | undefined) {
@@ -533,27 +541,60 @@ function isLiveBusFresh(bus: OdptBusRecord, now: Date) {
   return !Number.isFinite(validUntil) || validUntil + validityGraceMs >= now.getTime();
 }
 
-function liveBusTable(bus: OdptBusRecord, timetables: BusTimetable[], observedAt: Date) {
-  const busTimetableId = referenceId(bus['odpt:busTimetable'] ?? undefined);
-  if (busTimetableId) {
-    const exact = timetables.find(
-      (timetable) =>
-        referenceId(timetable['owl:sameAs']) === busTimetableId ||
-        timetable['@id'] === busTimetableId,
-    );
-    if (exact) return exact;
+interface IndexedLiveTimetable {
+  timetable: BusTimetable;
+  stopIndexes: Map<string, number>;
+}
+
+interface LiveTimetableIndex {
+  byId: Map<string, IndexedLiveTimetable>;
+  byRoutePattern: Map<string, IndexedLiveTimetable[]>;
+}
+
+function createLiveTimetableIndex(timetables: BusTimetable[]): LiveTimetableIndex {
+  const byId = new Map<string, IndexedLiveTimetable>();
+  const byRoutePattern = new Map<string, IndexedLiveTimetable[]>();
+  for (const timetable of timetables) {
+    const indexed: IndexedLiveTimetable = { timetable, stopIndexes: new Map() };
+    const objects = timetable['odpt:busTimetableObject'] || [];
+    for (let index = 0; index < objects.length; index += 1) {
+      const poleId = referenceId(objects[index]['odpt:busstopPole']);
+      if (poleId && !indexed.stopIndexes.has(poleId)) {
+        indexed.stopIndexes.set(poleId, index);
+      }
+    }
+
+    if (timetable['@id']) byId.set(timetable['@id'], indexed);
+    const sameAsId = referenceId(timetable['owl:sameAs']);
+    if (sameAsId) byId.set(sameAsId, indexed);
+    const routePatternId = referenceId(timetable['odpt:busroutePattern']);
+    if (routePatternId) {
+      const routeTimetables = byRoutePattern.get(routePatternId) || [];
+      routeTimetables.push(indexed);
+      byRoutePattern.set(routePatternId, routeTimetables);
+    }
   }
+  return { byId, byRoutePattern };
+}
+
+function liveBusTable(
+  bus: OdptBusRecord,
+  timetableIndex: LiveTimetableIndex,
+  observedAt: Date,
+): IndexedLiveTimetable | undefined {
+  const busTimetableId = referenceId(bus['odpt:busTimetable'] ?? undefined);
+  const exact = busTimetableId ? timetableIndex.byId.get(busTimetableId) : undefined;
+  if (exact) return exact;
 
   const routePatternId = referenceId(bus['odpt:busroutePattern']);
   const fromPoleId = referenceId(bus['odpt:fromBusstopPole']);
   if (!routePatternId || !fromPoleId) return undefined;
 
-  let closest: { timetable: BusTimetable; difference: number } | undefined;
-  for (const timetable of timetables) {
-    if (referenceId(timetable['odpt:busroutePattern']) !== routePatternId) continue;
-    const origin = timetable['odpt:busTimetableObject']?.find(
-      (item) => referenceId(item['odpt:busstopPole']) === fromPoleId,
-    );
+  let closest: { indexed: IndexedLiveTimetable; difference: number } | undefined;
+  for (const indexed of timetableIndex.byRoutePattern.get(routePatternId) || []) {
+    const fromIndex = indexed.stopIndexes.get(fromPoleId);
+    if (fromIndex === undefined) continue;
+    const origin = indexed.timetable['odpt:busTimetableObject']?.[fromIndex];
     const scheduledTime = origin?.['odpt:departureTime'] || origin?.['odpt:arrivalTime'];
     const expectedTime = scheduledTime
       ? closestScheduledTime(scheduledTime, observedAt)
@@ -561,18 +602,19 @@ function liveBusTable(bus: OdptBusRecord, timetables: BusTimetable[], observedAt
     if (!expectedTime) continue;
     const difference = Math.abs(expectedTime.getTime() - observedAt.getTime());
     if (!closest || difference < closest.difference) {
-      closest = { timetable, difference };
+      closest = { indexed, difference };
     }
   }
-  return closest && closest.difference <= 45 * 60_000 ? closest.timetable : undefined;
+  return closest && closest.difference <= 45 * 60_000 ? closest.indexed : undefined;
 }
 
 function estimateLiveArrival(
   bus: OdptBusRecord,
-  timetable: BusTimetable,
+  indexedTimetable: IndexedLiveTimetable,
   stopIds: ReadonlySet<string>,
   now: Date,
 ): Departure | null {
+  const timetable = indexedTimetable.timetable;
   const fromPoleId = referenceId(bus['odpt:fromBusstopPole']);
   const observedAtValue = bus['odpt:fromBusstopPoleTime'];
   const observedAt = Date.parse(observedAtValue || '');
@@ -581,10 +623,8 @@ function estimateLiveArrival(
   }
 
   const objects = timetable['odpt:busTimetableObject'] || [];
-  const fromIndex = objects.findIndex(
-    (item) => referenceId(item['odpt:busstopPole']) === fromPoleId,
-  );
-  if (fromIndex < 0) return null;
+  const fromIndex = indexedTimetable.stopIndexes.get(fromPoleId);
+  if (fromIndex === undefined) return null;
   const source = objects[fromIndex];
   const sourceSeconds = serviceTimeSeconds(
     source['odpt:departureTime'] || source['odpt:arrivalTime'],
@@ -592,7 +632,7 @@ function estimateLiveArrival(
   if (sourceSeconds === null) return null;
 
   const observedDate = new Date(observedAt);
-  const candidates: { index: number; arrival: Date }[] = [];
+  let nearest: { index: number; arrival: Date } | null = null;
   for (let index = fromIndex + 1; index < objects.length; index += 1) {
     const item = objects[index];
     if (!stopIds.has(referenceId(item['odpt:busstopPole']) || '')) continue;
@@ -602,14 +642,18 @@ function estimateLiveArrival(
     while (remainingSeconds < 0) remainingSeconds += 24 * 60 * 60;
     if (remainingSeconds > 4 * 60 * 60) continue;
     const arrival = new Date(observedDate.getTime() + remainingSeconds * 1000);
-    if (arrival.getTime() > now.getTime()) candidates.push({ index, arrival });
+    if (
+      arrival.getTime() > now.getTime() &&
+      (!nearest || arrival.getTime() < nearest.arrival.getTime())
+    ) {
+      nearest = { index, arrival };
+    }
   }
-  const candidate = candidates.sort((a, b) => a.arrival.getTime() - b.arrival.getTime())[0];
-  if (!candidate) return null;
+  if (!nearest) return null;
 
-  const timetableObject = { ...objects[candidate.index] };
+  const timetableObject = { ...objects[nearest.index] };
   return {
-    departure: candidate.arrival,
+    departure: nearest.arrival,
     timetable,
     timetableObject,
     liveBusNumber: String(bus['odpt:busNumber'] || ''),
@@ -631,6 +675,7 @@ export function analyzeLiveArrivals(
       .filter((name): name is string => Boolean(name))
       .map(normalizeDestination),
   );
+  const timetableIndex = createLiveTimetableIndex(timetables);
   const predictions: Departure[] = [];
   const seenBuses = new Set<string>();
   const diagnostics: LiveArrivalDiagnostics = {
@@ -652,14 +697,19 @@ export function analyzeLiveArrivals(
     const observedAtTime = Date.parse(observedAtValue || '');
     if (!Number.isFinite(observedAtTime)) continue;
     const observedAt = new Date(observedAtTime);
-    const timetable = liveBusTable(bus, timetables, observedAt);
-    if (!timetable) continue;
+    const indexedTimetable = liveBusTable(bus, timetableIndex, observedAt);
+    if (!indexedTimetable) continue;
     diagnostics.timetableMatches += 1;
+    const timetable = indexedTimetable.timetable;
 
     const fromPoleId = referenceId(bus['odpt:fromBusstopPole']);
-    const sourceObject = timetable['odpt:busTimetableObject']?.find(
-      (item) => referenceId(item['odpt:busstopPole']) === fromPoleId,
-    );
+    const sourceIndex = fromPoleId
+      ? indexedTimetable.stopIndexes.get(fromPoleId)
+      : undefined;
+    const sourceObject =
+      sourceIndex === undefined
+        ? undefined
+        : timetable['odpt:busTimetableObject']?.[sourceIndex];
     if (
       sourceObject &&
       serviceTimeSeconds(sourceObject['odpt:departureTime'] || sourceObject['odpt:arrivalTime']) !==
@@ -668,7 +718,7 @@ export function analyzeLiveArrivals(
       diagnostics.sourceStopMatches += 1;
     }
 
-    const prediction = estimateLiveArrival(bus, timetable, stopIdSet, now);
+    const prediction = estimateLiveArrival(bus, indexedTimetable, stopIdSet, now);
     if (!prediction) continue;
     diagnostics.arrivalEstimates += 1;
 

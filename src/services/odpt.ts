@@ -36,6 +36,7 @@ export type BusTimetable = OdptBusTimetableRecord;
 
 let stopsCache: { expiresAt: number; items: BusStop[] } | null = null;
 let stopsRequest: Promise<BusStop[]> | null = null;
+let stopNamesByPoleId = new Map<string, string>();
 let liveBusCache: { expiresAt: number; items: OdptBusRecord[] } | null = null;
 let liveBusRequest: Promise<OdptBusRecord[]> | null = null;
 const timetableCache = new Map<string, { expiresAt: number; items: BusTimetable[] }>();
@@ -187,7 +188,7 @@ function mapStop(record: OdptBusStopRecord): BusStop | null {
 
 export async function getBusStops(forceRefresh = false): Promise<BusStop[]> {
   if (!forceRefresh && stopsCache && stopsCache.expiresAt > Date.now()) return stopsCache.items;
-  if (!forceRefresh && stopsRequest) return stopsRequest;
+  if (stopsRequest) return stopsRequest;
   const request = fetchRecords<OdptBusStopRecord>(
     makeUrl('odpt:BusstopPole', { 'odpt:operator': OPERATOR_ID }),
     'バス停データ',
@@ -195,6 +196,11 @@ export async function getBusStops(forceRefresh = false): Promise<BusStop[]> {
     .then((records) => {
       const items = records.map(mapStop).filter((stop): stop is BusStop => stop !== null);
       stopsCache = { expiresAt: Date.now() + STOPS_CACHE_TTL, items };
+      stopNamesByPoleId = new Map();
+      for (const stop of items) {
+        stopNamesByPoleId.set(stop.id, stop.name);
+        for (const alias of stop.idAliases) stopNamesByPoleId.set(alias, stop.name);
+      }
       return items;
     })
     .finally(() => {
@@ -266,7 +272,7 @@ function matchesCalendar(record: BusTimetable, calendar: OdptCalendar): boolean 
 function destinationName(record: BusTimetable): string | undefined {
   const lastStop = record['odpt:busTimetableObject']?.at(-1);
   const poleId = referenceId(lastStop?.['odpt:busstopPole']);
-  const stopName = stopsCache?.items.find((stop) => stop.id === poleId)?.name;
+  const stopName = poleId ? stopNamesByPoleId.get(poleId) : undefined;
   return stopName || lastStop?.['odpt:note']?.split(':')[0] || record['dc:title'];
 }
 
@@ -297,11 +303,12 @@ export async function getBusTimetablesForStops(
     );
     if (matchingObjects.length === 0) continue;
 
+    const matchingObjectSet = new Set(matchingObjects);
     const destination = destinationName(record);
     const matchingTimetable: BusTimetable = {
       ...record,
       'odpt:busTimetableObject': timetableObjects.map((item) =>
-        matchingObjects.includes(item) && !item['odpt:destinationSign']
+        matchingObjectSet.has(item) && !item['odpt:destinationSign']
           ? { ...item, 'odpt:destinationSign': destination }
           : item,
       ),

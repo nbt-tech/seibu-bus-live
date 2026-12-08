@@ -2,6 +2,9 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const STORAGE_KEY = '@seibu-bus-live/diagnostics';
 const MAX_ENTRIES = 300;
+const DEDUPE_WINDOW_MS = 750;
+const FLUSH_DELAY_MS = 350;
+const MAX_PENDING_ENTRIES = 20;
 
 export interface DiagnosticEntry {
   timestamp: string;
@@ -10,6 +13,9 @@ export interface DiagnosticEntry {
 }
 
 let writeQueue: Promise<void> = Promise.resolve();
+let pendingEntries: DiagnosticEntry[] = [];
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+const recentEvents = new Map<string, number>();
 
 function sanitize(value: unknown, depth = 0): unknown {
   if (typeof value === 'string') {
@@ -73,29 +79,71 @@ function sanitizeDetails(details: Record<string, unknown>): Record<string, unkno
 }
 
 export function recordDiagnostic(event: string, details: Record<string, unknown> = {}) {
+  const sanitizedDetails = sanitizeDetails(details);
+  const now = Date.now();
+  const signature = JSON.stringify([event, sanitizedDetails]);
+  const previousEventAt = recentEvents.get(signature);
+  if (previousEventAt !== undefined && now - previousEventAt < DEDUPE_WINDOW_MS) {
+    return;
+  }
+  recentEvents.set(signature, now);
+  if (recentEvents.size > 500) {
+    for (const [key, timestamp] of recentEvents) {
+      if (now - timestamp >= DEDUPE_WINDOW_MS) recentEvents.delete(key);
+    }
+  }
+
   const entry: DiagnosticEntry = {
     timestamp: new Date().toISOString(),
     event,
-    details: sanitizeDetails(details),
+    details: sanitizedDetails,
   };
 
+  pendingEntries.push(entry);
+  if (pendingEntries.length >= MAX_PENDING_ENTRIES) {
+    void flushPendingEntries();
+  } else if (!flushTimer) {
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      void flushPendingEntries();
+    }, FLUSH_DELAY_MS);
+  }
+}
+
+async function flushPendingEntries() {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  if (pendingEntries.length === 0) {
+    await writeQueue;
+    return;
+  }
+
+  const batch = pendingEntries;
+  pendingEntries = [];
   writeQueue = writeQueue
     .then(async () => {
       const raw = await AsyncStorage.getItem(STORAGE_KEY);
       const entries = raw ? parseEntries(raw) : [];
       await AsyncStorage.setItem(
         STORAGE_KEY,
-        JSON.stringify([...entries, entry].slice(-MAX_ENTRIES)),
+        JSON.stringify([...entries, ...batch].slice(-MAX_ENTRIES)),
       );
     })
     .catch((error: unknown) => {
       console.warn('診断ログを保存できませんでした', error);
     });
+  await writeQueue;
 }
 
 export async function exportDiagnosticLog() {
-  await writeQueue;
+  await flushPendingEntries();
   const raw = await AsyncStorage.getItem(STORAGE_KEY);
   if (!raw) return '診断ログはありません。';
   return parseEntries(raw).map((entry) => JSON.stringify(entry)).join('\n');
+}
+
+export async function flushDiagnosticLog() {
+  await flushPendingEntries();
 }

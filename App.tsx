@@ -51,7 +51,11 @@ import { distanceInMeters } from './src/utils/distance';
 import { groupBusStops, type BusStopGroup } from './src/utils/busStops';
 import type { OdptBusRecord, OdptCalendar, OdptReference } from './src/types/odpt';
 import * as LiveActivity from './modules/live-activity';
-import { exportDiagnosticLog, recordDiagnostic } from './src/services/diagnostics';
+import {
+  exportDiagnosticLog,
+  flushDiagnosticLog,
+  recordDiagnostic,
+} from './src/services/diagnostics';
 
 const FAVORITES_KEY = '@seibu-bus-live/favorites';
 const WALKING_METERS_PER_MINUTE = 80;
@@ -217,19 +221,32 @@ export default function App() {
   const [loadingStops, setLoadingStops] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const loadStopsRequestRef = useRef<Promise<void> | null>(null);
+  const locationLoadRequestRef = useRef<
+    Promise<{ location: Coordinates | null; message: string | null }> | null
+  >(null);
   const [selectedStop, setSelectedStop] = useState<BusStopGroup | null>(null);
   const [selectedDeparture, setSelectedDeparture] = useState<Departure | null>(null);
   const timetableListRef = useRef<FlatList<Departure | TimetableHourGroup> | null>(null);
   const [refreshingSelectedStop, setRefreshingSelectedStop] = useState(false);
   const selectedStopRef = useRef(selectedStop);
   const refreshRequestRef = useRef(0);
+  const selectedStopRefreshRef = useRef<{
+    stopId: string;
+    requestId: number;
+    promise: Promise<void>;
+  } | null>(null);
   const [selectedCalendar, setSelectedCalendar] = useState<OdptCalendar>(() =>
     getCalendarForDate(new Date()),
   );
   const [selectedRouteKey, setSelectedRouteKey] = useState('all');
   const [selectedView, setSelectedView] = useState<'next' | 'timetable'>('next');
   const [routeChooserVisible, setRouteChooserVisible] = useState(false);
+  const routeChooserOpenRef = useRef(false);
   const [routeChooserMode, setRouteChooserMode] = useState<'direction' | 'route'>('direction');
+  const [liveActivityBusy, setLiveActivityBusy] = useState(false);
+  const liveActivityOperationRef = useRef(false);
+  const diagnosticsExportInFlightRef = useRef(false);
   const [timetables, setTimetables] = useState<BusTimetable[]>([]);
   const [loadingTimetable, setLoadingTimetable] = useState(false);
   const [timetableError, setTimetableError] = useState<string | null>(null);
@@ -256,92 +273,118 @@ export default function App() {
   useEffect(() => {
     selectedStopRef.current = selectedStop;
     refreshRequestRef.current += 1;
+    selectedStopRefreshRef.current = null;
     setRefreshingSelectedStop(false);
   }, [selectedCalendar, selectedStop]);
 
-  const loadStops = useCallback(async (force = false) => {
+  const loadStops = useCallback((force = false) => {
+    if (loadStopsRequestRef.current) return loadStopsRequestRef.current;
     setLoadError(null);
     setLoadingStops(true);
+    const startedAt = Date.now();
     recordDiagnostic('stops.load.started', { force });
-    try {
-      const items = await getBusStops(force);
-      setStops(items);
-      recordDiagnostic('stops.load.succeeded', { count: items.length, force });
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : 'バス停を取得できませんでした');
-      recordDiagnostic('stops.load.failed', { error });
-    } finally {
-      setLoadingStops(false);
-      setRefreshing(false);
-    }
+    const request = (async () => {
+      try {
+        const items = await getBusStops(force);
+        setStops(items);
+        recordDiagnostic('stops.load.succeeded', {
+          count: items.length,
+          force,
+          durationMs: Date.now() - startedAt,
+        });
+      } catch (error) {
+        setLoadError(error instanceof Error ? error.message : 'バス停を取得できませんでした');
+        recordDiagnostic('stops.load.failed', { error });
+      } finally {
+        setLoadingStops(false);
+        setRefreshing(false);
+        loadStopsRequestRef.current = null;
+      }
+    })();
+    loadStopsRequestRef.current = request;
+    return request;
   }, []);
 
-  const refreshSelectedStop = useCallback(async () => {
-    if (!selectedStop) return;
+  const refreshSelectedStop = useCallback(() => {
+    if (!selectedStop) return Promise.resolve();
     const stop = selectedStop;
+    const activeRequest = selectedStopRefreshRef.current;
+    if (activeRequest?.stopId === stop.id) return activeRequest.promise;
     const requestId = ++refreshRequestRef.current;
     setRefreshingSelectedStop(true);
 
-    try {
-      const liveBusRequest = isCurrentCalendar
-        ? getLiveBuses(true)
-        : Promise.resolve(null);
-      const [timetableResult, liveBusResult] = await Promise.allSettled([
-        getBusTimetablesForStops(
-          stop.poleIds,
-          stop.routePatternIds,
-          selectedCalendar,
-          true,
-        ),
-        liveBusRequest,
-      ]);
-      if (selectedStopRef.current?.id !== stop.id) return;
-
-      if (timetableResult.status === 'fulfilled') {
-        setTimetables(timetableResult.value);
-        setTimetableError(null);
-        recordDiagnostic('timetable.refresh.succeeded', {
-          stop: stopName(stop),
-          count: timetableResult.value.length,
-        });
-      } else {
-        recordDiagnostic('timetable.refresh.failed', {
-          stop: stopName(stop),
-          error: timetableResult.reason,
-        });
-        setTimetableError(
-          timetableResult.reason instanceof Error
-            ? timetableResult.reason.message
-            : '時刻表を取得できませんでした',
-        );
-      }
-
-      if (liveBusResult.status === 'fulfilled') {
-        if (liveBusResult.value) {
-          setLiveBuses(liveBusResult.value);
-          setLiveBusUpdatedAt(new Date());
-          setLiveBusError(null);
-          recordDiagnostic('live_buses.refresh.succeeded', {
-            stop: stopName(stop),
-            count: liveBusResult.value.length,
-          });
+    const request = (async () => {
+      try {
+        const liveBusRequest = isCurrentCalendar
+          ? getLiveBuses(true)
+          : Promise.resolve(null);
+        const [timetableResult, liveBusResult] = await Promise.allSettled([
+          getBusTimetablesForStops(
+            stop.poleIds,
+            stop.routePatternIds,
+            selectedCalendar,
+            true,
+          ),
+          liveBusRequest,
+        ]);
+        if (
+          selectedStopRef.current?.id !== stop.id ||
+          refreshRequestRef.current !== requestId
+        ) {
+          return;
         }
-      } else {
-        recordDiagnostic('live_buses.refresh.failed', {
-          stop: stopName(stop),
-          error: liveBusResult.reason,
-        });
-        setLiveBusError(
-          liveBusResult.reason instanceof Error
-            ? liveBusResult.reason.message
-            : 'リアルタイム運行情報を取得できませんでした',
-        );
+
+        if (timetableResult.status === 'fulfilled') {
+          setTimetables(timetableResult.value);
+          setTimetableError(null);
+          recordDiagnostic('timetable.refresh.succeeded', {
+            stop: stopName(stop),
+            count: timetableResult.value.length,
+          });
+        } else {
+          recordDiagnostic('timetable.refresh.failed', {
+            stop: stopName(stop),
+            error: timetableResult.reason,
+          });
+          setTimetableError(
+            timetableResult.reason instanceof Error
+              ? timetableResult.reason.message
+              : '時刻表を取得できませんでした',
+          );
+        }
+
+        if (liveBusResult.status === 'fulfilled') {
+          if (liveBusResult.value) {
+            setLiveBuses(liveBusResult.value);
+            setLiveBusUpdatedAt(new Date());
+            setLiveBusError(null);
+            recordDiagnostic('live_buses.refresh.succeeded', {
+              stop: stopName(stop),
+              count: liveBusResult.value.length,
+            });
+          }
+        } else {
+          recordDiagnostic('live_buses.refresh.failed', {
+            stop: stopName(stop),
+            error: liveBusResult.reason,
+          });
+          setLiveBusError(
+            liveBusResult.reason instanceof Error
+              ? liveBusResult.reason.message
+              : 'リアルタイム運行情報を取得できませんでした',
+          );
+        }
+      } finally {
+        if (refreshRequestRef.current === requestId) {
+          setRefreshingSelectedStop(false);
+          if (selectedStopRefreshRef.current?.requestId === requestId) {
+            selectedStopRefreshRef.current = null;
+          }
+        }
       }
-    } finally {
-      if (refreshRequestRef.current === requestId) {
-        setRefreshingSelectedStop(false);
-      }
-    }
+    })();
+    selectedStopRefreshRef.current = { stopId: stop.id, requestId, promise: request };
+    return request;
   }, [isCurrentCalendar, selectedCalendar, selectedStop]);
 
   useEffect(() => {
@@ -360,31 +403,76 @@ export default function App() {
       });
 
     let active = true;
-    void (async () => {
-      try {
+    const locationRequest =
+      locationLoadRequestRef.current ||
+      (async () => {
         const permission = await Location.requestForegroundPermissionsAsync();
-        if (!active) return;
         if (permission.status !== 'granted') {
-          setLocationMessage('位置情報なし');
           recordDiagnostic('location.permission_denied', { status: permission.status });
-          return;
+          return { location: null, message: '位置情報なし' };
         }
-        const current = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        });
+
+        let lastKnown: Coordinates | null = null;
+        try {
+          const cached = await Location.getLastKnownPositionAsync({
+            maxAge: 5 * 60 * 1000,
+            requiredAccuracy: 1000,
+          });
+          if (cached) {
+            lastKnown = {
+              latitude: cached.coords.latitude,
+              longitude: cached.coords.longitude,
+            };
+          }
+        } catch (error) {
+          recordDiagnostic('location.last_known.failed', { error });
+        }
+
+        try {
+          let timeout: ReturnType<typeof setTimeout> | undefined;
+          const current = await Promise.race([
+            Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
+            new Promise<never>((_, reject) => {
+              timeout = setTimeout(
+                () => reject(new Error('現在地の取得がタイムアウトしました')),
+                12_000,
+              );
+            }),
+          ]).finally(() => {
+            if (timeout) clearTimeout(timeout);
+          });
+          return {
+            location: {
+              latitude: current.coords.latitude,
+              longitude: current.coords.longitude,
+            },
+            message: null,
+          };
+        } catch (error) {
+          recordDiagnostic(lastKnown ? 'location.refresh.failed' : 'location.load.failed', {
+            error,
+          });
+          if (lastKnown) return { location: lastKnown, message: null };
+          return { location: null, message: '現在地を取得できません' };
+        }
+      })();
+    locationLoadRequestRef.current = locationRequest;
+    void locationRequest
+      .then((result) => {
         if (!active) return;
-        setLocation({
-          latitude: current.coords.latitude,
-          longitude: current.coords.longitude,
-        });
-        setLocationMessage(null);
-      } catch (error) {
-        if (active) {
-          setLocationMessage('現在地を取得できません');
-          recordDiagnostic('location.load.failed', { error });
+        setLocation(result.location);
+        setLocationMessage(result.message);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setLocationMessage('現在地を取得できません');
+        recordDiagnostic('location.load.failed', { error });
+      })
+      .finally(() => {
+        if (locationLoadRequestRef.current === locationRequest) {
+          locationLoadRequestRef.current = null;
         }
-      }
-    })();
+      });
 
     return () => {
       active = false;
@@ -436,6 +524,7 @@ export default function App() {
     setLoadingTimetable(true);
     setTimetableError(null);
     setTimetables([]);
+    const startedAt = Date.now();
     recordDiagnostic('timetable.load.started', {
       stop: stopName(selectedStop),
       calendar: selectedCalendar,
@@ -451,6 +540,7 @@ export default function App() {
           recordDiagnostic('timetable.load.succeeded', {
             stop: stopName(selectedStop),
             count: items.length,
+            durationMs: Date.now() - startedAt,
           });
         }
       })
@@ -476,6 +566,7 @@ export default function App() {
   useEffect(() => {
     let active = true;
     let hasLoaded = false;
+    let requestInFlight = false;
     let timer: ReturnType<typeof setInterval> | undefined;
 
     setLiveBuses([]);
@@ -489,6 +580,9 @@ export default function App() {
     }
 
     const refreshLiveBuses = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      const startedAt = Date.now();
       if (!hasLoaded) setLoadingLiveBuses(true);
       try {
         const items = await getLiveBuses();
@@ -499,6 +593,7 @@ export default function App() {
         recordDiagnostic('live_buses.refresh.succeeded', {
           stop: stopName(selectedStop),
           count: items.length,
+          durationMs: Date.now() - startedAt,
         });
       } catch (error) {
         if (active) {
@@ -512,6 +607,7 @@ export default function App() {
         }
       } finally {
         hasLoaded = true;
+        requestInFlight = false;
         if (active) setLoadingLiveBuses(false);
       }
     };
@@ -524,28 +620,43 @@ export default function App() {
     };
   }, [isCurrentCalendar, selectedStop]);
 
-  const stopGroups = useMemo(() => groupBusStops(stops), [stops]);
+  const stopGroups = useMemo(() => {
+    const startedAt = Date.now();
+    const groups = groupBusStops(stops);
+    const durationMs = Date.now() - startedAt;
+    if (durationMs >= 50) {
+      recordDiagnostic('stops.grouping.slow', {
+        stopCount: stops.length,
+        groupCount: groups.length,
+        durationMs,
+      });
+    }
+    return groups;
+  }, [stops]);
   const favoriteStops = useMemo(
-    () =>
-      stopGroups
-        .filter((group) => group.poleIds.some((id) => favorites.includes(id)))
-        .sort(
-          (a, b) =>
-            favorites.findIndex((id) => a.poleIds.includes(id)) -
-            favorites.findIndex((id) => b.poleIds.includes(id)),
-        ),
+    () => {
+      const favoriteOrder = new Map(favorites.map((id, index) => [id, index]));
+      return stopGroups
+        .filter((group) => group.poleIds.some((id) => favoriteOrder.has(id)))
+        .sort((a, b) => {
+          const aOrder = Math.min(...a.poleIds.map((id) => favoriteOrder.get(id) ?? Infinity));
+          const bOrder = Math.min(...b.poleIds.map((id) => favoriteOrder.get(id) ?? Infinity));
+          return aOrder - bOrder;
+        });
+    },
     [favorites, stopGroups],
   );
-  const orderedStops = useMemo(() => {
-    const normalizedQuery = search.trim().toLocaleLowerCase();
-    const matching = stopGroups.filter((stop) => {
-      if (!normalizedQuery) return true;
-      return `${stop.name} ${stop.kana} ${stop.poleIds.join(' ')}`
-        .toLocaleLowerCase()
-        .includes(normalizedQuery);
-    });
-    if (!location) return matching;
-    return matching
+  const searchableStops = useMemo(
+    () =>
+      stopGroups.map((stop) => ({
+        stop,
+        searchText: `${stop.name} ${stop.kana} ${stop.poleIds.join(' ')}`.toLocaleLowerCase(),
+      })),
+    [stopGroups],
+  );
+  const stopsByDistance = useMemo(() => {
+    if (!location) return stopGroups;
+    return stopGroups
       .map((stop) => ({
         stop,
         distance: Math.min(
@@ -559,7 +670,17 @@ export default function App() {
       }))
       .sort((a, b) => a.distance - b.distance)
       .map(({ stop }) => stop);
-  }, [location, search, stopGroups]);
+  }, [location, stopGroups]);
+  const orderedStops = useMemo(() => {
+    const normalizedQuery = search.trim().toLocaleLowerCase();
+    if (!normalizedQuery) return stopsByDistance;
+    const matchingStopIds = new Set(
+      searchableStops
+        .filter(({ searchText }) => searchText.includes(normalizedQuery))
+        .map(({ stop }) => stop.id),
+    );
+    return stopsByDistance.filter((stop) => matchingStopIds.has(stop.id));
+  }, [search, searchableStops, stopsByDistance]);
 
   const stopNamesByPoleId = useMemo(
     () => {
@@ -654,26 +775,37 @@ export default function App() {
     () => getDeparturesForChoice(timetableDepartures, selectedRouteKey),
     [selectedRouteKey, timetableDepartures],
   );
-  const liveArrivalAnalysis = useMemo(
-    () =>
-      selectedStop && isCurrentCalendar
-        ? analyzeLiveArrivals(liveBuses, timetables, {
-            stopIds: selectedStopPoleIds,
-            stopNames: stopNamesByPoleId,
-            now: liveAnalysisNow,
-          })
-        : {
-            predictions: [],
-            diagnostics: {
-              freshBuses: 0,
-              busesWithRoutePattern: 0,
-              timetableMatches: 0,
-              sourceStopMatches: 0,
-              arrivalEstimates: 0,
-              excludedTerminals: 0,
-            },
-          },
-    [
+  const liveArrivalAnalysis = useMemo(() => {
+    if (!selectedStop || !isCurrentCalendar) {
+      return {
+        predictions: [],
+        diagnostics: {
+          freshBuses: 0,
+          busesWithRoutePattern: 0,
+          timetableMatches: 0,
+          sourceStopMatches: 0,
+          arrivalEstimates: 0,
+          excludedTerminals: 0,
+        },
+      };
+    }
+    const startedAt = Date.now();
+    const analysis = analyzeLiveArrivals(liveBuses, timetables, {
+      stopIds: selectedStopPoleIds,
+      stopNames: stopNamesByPoleId,
+      now: liveAnalysisNow,
+    });
+    const durationMs = Date.now() - startedAt;
+    if (durationMs >= 50) {
+      recordDiagnostic('live_arrivals.analysis.slow', {
+        busCount: liveBuses.length,
+        timetableCount: timetables.length,
+        predictionCount: analysis.predictions.length,
+        durationMs,
+      });
+    }
+    return analysis;
+  }, [
       isCurrentCalendar,
       liveAnalysisNow,
       liveBuses,
@@ -681,8 +813,7 @@ export default function App() {
       selectedStopPoleIds,
       stopNamesByPoleId,
       timetables,
-    ],
-  );
+    ]);
   const liveArrivalPredictions = liveArrivalAnalysis.predictions;
   const filteredLiveArrivals = useMemo(
     () => getDeparturesForChoice(liveArrivalPredictions, selectedRouteKey),
@@ -859,6 +990,8 @@ export default function App() {
 
   const showStop = useCallback((stop: BusStopGroup) => {
     recordDiagnostic('stop.opened', { stop: stopName(stop) });
+    routeChooserOpenRef.current = false;
+    setRouteChooserVisible(false);
     setSelectedCalendar(getCalendarForDate(new Date()));
     setSelectedRouteKey('all');
     setSelectedView('next');
@@ -882,6 +1015,8 @@ export default function App() {
       setSelectedRouteKey('all');
       setSelectedView('timetable');
       setSelectedDeparture(null);
+      routeChooserOpenRef.current = false;
+      setRouteChooserVisible(false);
       recordDiagnostic('timetable.stop_selected', { stop: stopName(stop) });
       setSelectedStop(stop);
     },
@@ -889,7 +1024,9 @@ export default function App() {
   );
 
   const startOrUpdateLiveActivity = useCallback(async (departure: Departure) => {
-    if (!selectedStop) return;
+    if (!selectedStop || liveActivityOperationRef.current) return;
+    liveActivityOperationRef.current = true;
+    setLiveActivityBusy(true);
     try {
       const departureTime = departure.departure.getTime();
       const followingLiveDepartures = filteredLiveArrivals.filter(
@@ -943,10 +1080,16 @@ export default function App() {
         'ライブアクティビティを開始できません',
         error instanceof Error ? error.message : 'iOS 16.2以降の実機でお試しください。',
       );
+    } finally {
+      liveActivityOperationRef.current = false;
+      setLiveActivityBusy(false);
     }
   }, [filteredDepartures, filteredLiveArrivals, selectedStop]);
 
   const endLiveActivity = useCallback(async () => {
+    if (liveActivityOperationRef.current) return;
+    liveActivityOperationRef.current = true;
+    setLiveActivityBusy(true);
     try {
       await LiveActivity.end();
       setLiveActivityActive(false);
@@ -958,6 +1101,9 @@ export default function App() {
         'ライブアクティビティを終了できません',
         error instanceof Error ? error.message : 'もう一度お試しください。',
       );
+    } finally {
+      liveActivityOperationRef.current = false;
+      setLiveActivityBusy(false);
     }
   }, []);
 
@@ -972,6 +1118,7 @@ export default function App() {
         liveArrivalCount: liveArrivalPredictions.length,
       });
       if (selectedRouteKey !== routeKey) setSelectedRouteKey(routeKey);
+      routeChooserOpenRef.current = false;
       setRouteChooserVisible(false);
     },
     [
@@ -984,20 +1131,28 @@ export default function App() {
   );
 
   const shareDiagnosticLogs = useCallback(async () => {
+    if (diagnosticsExportInFlightRef.current) return;
+    diagnosticsExportInFlightRef.current = true;
     try {
       recordDiagnostic('diagnostics.export.requested');
       const message = await exportDiagnosticLog();
+      recordDiagnostic('diagnostics.export.prepared', { characters: message.length });
+      await flushDiagnosticLog();
       await Share.share({
         title: '西武バスアプリ診断ログ',
         message,
       });
       recordDiagnostic('diagnostics.export.completed', { characters: message.length });
+      await flushDiagnosticLog();
     } catch (error) {
       recordDiagnostic('diagnostics.export_failed', { error });
+      await flushDiagnosticLog();
       Alert.alert(
         '診断ログを共有できません',
         error instanceof Error ? error.message : 'もう一度お試しください。',
       );
+    } finally {
+      diagnosticsExportInFlightRef.current = false;
     }
   }, []);
 
@@ -1122,6 +1277,7 @@ export default function App() {
             }).start(({ finished }) => {
               if (!finished) return;
               routeModalTranslation.setValue({ x: 0, y: 0 });
+              routeChooserOpenRef.current = false;
               setRouteChooserVisible(false);
               recordDiagnostic('gesture.back', { screen: 'route_chooser' });
             });
@@ -1404,7 +1560,12 @@ export default function App() {
               selectedStopName={selectedStop ? stopName(selectedStop) : ''}
               stopNames={stopNamesByPoleId}
               onSelectStop={showStopTimetable}
-              canTrack={Platform.OS === 'ios' && LiveActivity.isAvailable && isCurrentCalendar}
+              canTrack={
+                Platform.OS === 'ios' &&
+                LiveActivity.isAvailable &&
+                isCurrentCalendar &&
+                !liveActivityBusy
+              }
               isTracked={
                 selectedDeparture?.departure.getTime() === liveActivityDepartureTimestamp
               }
@@ -1476,6 +1637,8 @@ export default function App() {
                       accessibilityRole="button"
                       accessibilityLabel="行き先・系統を変更"
                       onPress={() => {
+                        if (routeChooserOpenRef.current) return;
+                        routeChooserOpenRef.current = true;
                         routeModalTranslation.setValue({ x: 0, y: 0 });
                         setRouteChooserVisible(true);
                         recordDiagnostic('route_chooser.opened', {
@@ -1656,11 +1819,12 @@ export default function App() {
                 LiveActivity.isAvailable ? (
                   <View style={styles.liveActions}>
                     <Pressable
-                      disabled={!departures[0] || !isCurrentCalendar}
+                      disabled={!departures[0] || !isCurrentCalendar || liveActivityBusy}
                       onPress={() => departures[0] && void startOrUpdateLiveActivity(departures[0])}
                       style={({ pressed }) => [
                         styles.liveStartButton,
-                        (!departures[0] || !isCurrentCalendar) && styles.buttonDisabled,
+                        (!departures[0] || !isCurrentCalendar || liveActivityBusy) &&
+                          styles.buttonDisabled,
                         pressed && styles.pressed,
                       ]}
                     >
@@ -1672,7 +1836,11 @@ export default function App() {
                       </Text>
                     </Pressable>
                     {liveActivityActive && (
-                      <Pressable onPress={() => void endLiveActivity()} style={styles.liveEndButton}>
+                      <Pressable
+                        disabled={liveActivityBusy}
+                        onPress={() => void endLiveActivity()}
+                        style={styles.liveEndButton}
+                      >
                         <Text style={styles.liveEndText}>ライブアクティビティを終了</Text>
                       </Pressable>
                     )}
@@ -1687,6 +1855,7 @@ export default function App() {
       <Modal
         animationType="slide"
         onRequestClose={() => {
+          routeChooserOpenRef.current = false;
           setRouteChooserVisible(false);
           recordDiagnostic('route_chooser.closed');
         }}
@@ -1709,6 +1878,7 @@ export default function App() {
             <Pressable
               accessibilityRole="button"
               onPress={() => {
+                routeChooserOpenRef.current = false;
                 setRouteChooserVisible(false);
                 recordDiagnostic('route_chooser.closed');
               }}
