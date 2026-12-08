@@ -31,20 +31,26 @@ export interface OdptBusStopRecord {
   'geo:long'?: number | string;
 }
 
-export interface OdptBusTimetableObject {
+export interface OdptBusstopPoleTimetableObject {
+  'odpt:arrivalTime'?: string;
   'odpt:departureTime'?: string;
   'odpt:destinationSign'?: OdptReference;
+  'odpt:destinationBusstopPole'?: OdptReference;
   'odpt:busroutePattern'?: OdptReference;
   'odpt:busroute'?: OdptReference;
+  'odpt:isNonStepBus'?: boolean;
+  'odpt:isMidnight'?: boolean;
 }
 
-export interface OdptBusTimetableRecord {
-  '@id': string;
+export interface OdptBusstopPoleTimetableRecord {
+  '@id'?: string;
+  'owl:sameAs'?: OdptReference;
+  'dc:title'?: string;
   'odpt:operator'?: OdptReference | OdptReference[];
   'odpt:busstopPole'?: OdptReference | OdptReference[];
   'odpt:calendar'?: OdptCalendar | string | OdptReference;
   'odpt:busroute'?: OdptReference;
   'odpt:busroutePattern'?: OdptReference;
   'odpt:busDirection'?: string;
-  'odpt:busTimetableObject'?: OdptBusTimetableObject[];
+  'odpt:busstopPoleTimetableObject'?: OdptBusstopPoleTimetableObject[];
 }

@@ -1,6 +1,6 @@
 import type { BusTimetable } from '../services/odpt';
 import type {
-  OdptBusTimetableObject,
+  OdptBusstopPoleTimetableObject,
   OdptCalendar,
   OdptReference,
 } from '../types/odpt';
@@ -8,7 +8,7 @@ import type {
 export interface Departure {
   departure: Date;
   timetable: BusTimetable;
-  timetableObject: OdptBusTimetableObject;
+  timetableObject: OdptBusstopPoleTimetableObject;
 }
 
 export interface TimetableChoice {
@@ -121,12 +121,12 @@ function referenceLabel(reference: OdptReference | undefined) {
 
 export function getTimetableDestination(
   timetable: BusTimetable,
-  timetableObject?: OdptBusTimetableObject,
+  timetableObject?: OdptBusstopPoleTimetableObject,
 ) {
   return (
     referenceLabel(timetableObject?.['odpt:destinationSign']) ||
     referenceLabel(
-      timetable['odpt:busTimetableObject']?.find((item) => item['odpt:destinationSign'])
+      timetable['odpt:busstopPoleTimetableObject']?.find((item) => item['odpt:destinationSign'])
         ?.['odpt:destinationSign'],
     ) ||
     '行き先情報なし'
@@ -135,9 +135,9 @@ export function getTimetableDestination(
 
 export function getTimetableRoute(
   timetable: BusTimetable,
-  timetableObject?: OdptBusTimetableObject,
+  timetableObject?: OdptBusstopPoleTimetableObject,
 ) {
-  const firstObject = timetableObject || timetable['odpt:busTimetableObject']?.[0];
+  const firstObject = timetableObject || timetable['odpt:busstopPoleTimetableObject']?.[0];
   return (
     referenceLabel(timetable['odpt:busroutePattern']) ||
     referenceLabel(firstObject?.['odpt:busroutePattern']) ||
@@ -167,7 +167,9 @@ export function getTimetableChoices(timetables: BusTimetable[]): TimetableChoice
   const choices = new Map<string, TimetableChoice>();
   for (const timetable of timetables) {
     const timetableObjects =
-      timetable['odpt:busTimetableObject']?.filter((item) => item['odpt:departureTime']) || [];
+      timetable['odpt:busstopPoleTimetableObject']?.filter(
+        (item) => item['odpt:departureTime'],
+      ) || [];
     for (const timetableObject of timetableObjects) {
       const destination = getTimetableDestination(timetable, timetableObject);
       const route = getTimetableRoute(timetable, timetableObject);
@@ -219,7 +221,7 @@ function departureForTime(value: string, serviceDate: Date) {
 function collectDepartures(timetables: BusTimetable[], serviceDate: Date) {
   const departures: Departure[] = [];
   for (const timetable of timetables) {
-    for (const entry of timetable['odpt:busTimetableObject'] || []) {
+    for (const entry of timetable['odpt:busstopPoleTimetableObject'] || []) {
       const value = entry['odpt:departureTime'];
       if (!value) continue;
       const departure = departureForTime(value, serviceDate);

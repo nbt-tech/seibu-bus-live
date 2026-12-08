@@ -1,6 +1,6 @@
 import type {
   OdptBusStopRecord,
-  OdptBusTimetableRecord,
+  OdptBusstopPoleTimetableRecord,
   OdptCalendar,
   OdptIdentifier,
   OdptReference,
@@ -12,7 +12,7 @@ const STOPS_CACHE_TTL = 6 * 60 * 60 * 1000;
 const TIMETABLE_CACHE_TTL = 15 * 60 * 1000;
 const BUS_STOP_POLE_ID_PATTERN = /^odpt\.BusstopPole:[^\s/?#|]+$/;
 
-type OdptEndpoint = 'odpt:BusstopPole' | 'odpt:BusTimetable';
+type OdptEndpoint = 'odpt:BusstopPole' | 'odpt:BusstopPoleTimetable';
 
 export interface BusStop {
   id: string;
@@ -23,7 +23,7 @@ export interface BusStop {
   longitude: number;
 }
 
-export type BusTimetable = OdptBusTimetableRecord;
+export type BusTimetable = OdptBusstopPoleTimetableRecord;
 
 let stopsCache: { expiresAt: number; items: BusStop[] } | null = null;
 let stopsRequest: Promise<BusStop[]> | null = null;
@@ -209,7 +209,7 @@ export async function getBusTimetables(
   if (!forceRefresh && pending) return pending;
 
   const request = fetchRecords<BusTimetable>(
-    makeUrl('odpt:BusTimetable', {
+    makeUrl('odpt:BusstopPoleTimetable', {
       'odpt:operator': OPERATOR_ID,
       'odpt:busstopPole': stopId,
       'odpt:calendar': calendar,
@@ -242,6 +242,13 @@ export async function getBusTimetablesForStops(
     [...new Set(stopIds)].map((stopId) => getBusTimetables(stopId, calendar)),
   );
   const uniqueRecords = new Map<string, BusTimetable>();
-  records.flat().forEach((record) => uniqueRecords.set(record['@id'], record));
+  records
+    .flat()
+    .forEach((record) =>
+      uniqueRecords.set(
+        referenceId(record['owl:sameAs']) || record['@id'] || JSON.stringify(record),
+        record,
+      ),
+    );
   return [...uniqueRecords.values()];
 }
