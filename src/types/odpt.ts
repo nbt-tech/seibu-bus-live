@@ -15,9 +15,13 @@ export type OdptReference =
       'odpt:destinationSign'?: string;
     };
 
+export type OdptIdentifier = string | { '@id'?: string };
+
 export interface OdptBusStopRecord {
-  '@id': string;
+  '@id'?: string;
   'dc:title'?: string;
+  'dc:identifier'?: OdptIdentifier | OdptIdentifier[];
+  'owl:sameAs'?: OdptIdentifier | OdptIdentifier[];
   'odpt:busstopPoleTitle'?: string;
   'odpt:busstopPoleTitleKana'?: string;
   'odpt:busstopPoleName'?: string;

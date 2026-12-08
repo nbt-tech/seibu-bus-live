@@ -149,6 +149,32 @@ export default function App() {
   }, [loadStops]);
 
   useEffect(() => {
+    if (stops.length === 0 || favorites.length === 0) return;
+
+    const canonicalIdsByAlias = new Map<string, string>();
+    for (const stop of stops) {
+      for (const alias of stop.idAliases) canonicalIdsByAlias.set(alias, stop.id);
+    }
+
+    const migratedFavorites = [
+      ...new Set(favorites.map((id) => canonicalIdsByAlias.get(id) ?? id)),
+    ];
+    if (
+      migratedFavorites.length === favorites.length &&
+      migratedFavorites.every((id, index) => id === favorites[index])
+    ) {
+      return;
+    }
+
+    setFavorites(migratedFavorites);
+    void AsyncStorage.setItem(FAVORITES_KEY, JSON.stringify(migratedFavorites)).catch(
+      (error: unknown) => {
+        console.warn('お気に入りIDを更新できませんでした', error);
+      },
+    );
+  }, [favorites, stops]);
+
+  useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(timer);
   }, []);

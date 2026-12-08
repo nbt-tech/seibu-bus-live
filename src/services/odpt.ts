@@ -2,6 +2,7 @@ import type {
   OdptBusStopRecord,
   OdptBusTimetableRecord,
   OdptCalendar,
+  OdptIdentifier,
   OdptReference,
 } from '../types/odpt';
 
@@ -15,6 +16,7 @@ type OdptEndpoint = 'odpt:BusstopPole' | 'odpt:BusTimetable';
 
 export interface BusStop {
   id: string;
+  idAliases: string[];
   name: string;
   kana: string;
   latitude: number;
@@ -105,12 +107,16 @@ async function fetchRecords<T>(url: string, label: string): Promise<T[]> {
 }
 
 function assertBusStopPoleId(stopId: string): void {
-  if (!BUS_STOP_POLE_ID_PATTERN.test(stopId)) {
+  if (!isBusStopPoleId(stopId)) {
     throw new Error(
       `不正なバス停IDです: ${stopId || '(empty)'}。` +
         'ODPTの「odpt.BusstopPole:…」形式である必要があります。',
     );
   }
+}
+
+function isBusStopPoleId(value: string): boolean {
+  return BUS_STOP_POLE_ID_PATTERN.test(value);
 }
 
 function toFiniteNumber(value: number | string | undefined) {
@@ -129,12 +135,31 @@ function firstReferenceId(
   return values.map(referenceId).filter((value): value is string => Boolean(value));
 }
 
+function identifierValues(value: OdptIdentifier | OdptIdentifier[] | undefined): string[] {
+  const values = Array.isArray(value) ? value : value ? [value] : [];
+  return values
+    .map((item) => (typeof item === 'string' ? item : item['@id']))
+    .filter((item): item is string => Boolean(item));
+}
+
 function mapStop(record: OdptBusStopRecord): BusStop | null {
   const latitude = toFiniteNumber(record['geo:lat']);
   const longitude = toFiniteNumber(record['geo:long']);
-  if (!record['@id'] || latitude === null || longitude === null) return null;
+  if (latitude === null || longitude === null) return null;
+
+  const identifiers = [
+    ...new Set([
+      ...(record['@id'] ? [record['@id']] : []),
+      ...identifierValues(record['owl:sameAs']),
+      ...identifierValues(record['dc:identifier']),
+    ]),
+  ];
+  const id = identifiers.find(isBusStopPoleId);
+  if (!id) return null;
+
   return {
-    id: record['@id'],
+    id,
+    idAliases: identifiers.filter((identifier) => identifier !== id),
     name: record['odpt:busstopPoleTitle'] || record['odpt:busstopPoleName'] || record['dc:title'] || '',
     kana: record['odpt:busstopPoleTitleKana'] || record['odpt:busstopPoleNameKana'] || '',
     latitude,
