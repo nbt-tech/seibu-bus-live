@@ -1,14 +1,29 @@
 import type { BusTimetable } from '../services/odpt';
 import type {
-  OdptBusstopPoleTimetableObject,
+  OdptBusRecord,
+  OdptBusTimetableObject,
   OdptCalendar,
   OdptReference,
 } from '../types/odpt';
 
+const MAX_SHARED_DIRECTION_STOPS = 12;
+
 export interface Departure {
   departure: Date;
   timetable: BusTimetable;
-  timetableObject: OdptBusstopPoleTimetableObject;
+  timetableObject: OdptBusTimetableObject;
+  liveBusNumber?: string;
+  liveObservedAt?: Date;
+  liveFromStopId?: string;
+}
+
+export interface ItineraryStop {
+  id: string;
+  stopId: string;
+  name: string;
+  time: Date | null;
+  timeLabel: string;
+  isSelectedStop: boolean;
 }
 
 export interface TimetableChoice {
@@ -17,6 +32,33 @@ export interface TimetableChoice {
   route: string;
   direction: string;
   label: string;
+}
+
+export interface TimetableDirectionGroup {
+  key: string;
+  label: string;
+  routes: string[];
+  choiceKeys: string[];
+}
+
+export interface LiveArrivalOptions {
+  stopIds: readonly string[];
+  stopNames: ReadonlyMap<string, string>;
+  now: Date;
+}
+
+export interface LiveArrivalDiagnostics {
+  freshBuses: number;
+  busesWithRoutePattern: number;
+  timetableMatches: number;
+  sourceStopMatches: number;
+  arrivalEstimates: number;
+  excludedTerminals: number;
+}
+
+export interface LiveArrivalAnalysis {
+  predictions: Departure[];
+  diagnostics: LiveArrivalDiagnostics;
 }
 
 export const CALENDAR_OPTIONS: { calendar: OdptCalendar; label: string }[] = [
@@ -106,7 +148,7 @@ function referenceLabel(reference: OdptReference | undefined) {
   if (!reference) return undefined;
   if (typeof reference === 'string') {
     const readable = reference.split(/[.:/]/).filter(Boolean).pop();
-    return readable?.replace(/[_-]/g, ' ');
+    return readable?.replace(/_/g, ' ');
   }
   return (
     reference['odpt:destinationSign'] ||
@@ -115,18 +157,68 @@ function referenceLabel(reference: OdptReference | undefined) {
     reference['odpt:busstopPoleTitle'] ||
     reference['odpt:busstopPoleTitleKana'] ||
     reference['dc:title'] ||
-    reference['@id']?.split(/[.:/]/).filter(Boolean).pop()?.replace(/[_-]/g, ' ')
+    reference['@id']?.split(/[.:/]/).filter(Boolean).pop()?.replace(/_/g, ' ')
   );
+}
+
+function referenceId(reference: OdptReference | undefined) {
+  return typeof reference === 'string' ? reference : reference?.['@id'];
+}
+
+function sortByNaturalJapanese(left: string, right: string) {
+  return left.normalize('NFKC').localeCompare(right.normalize('NFKC'), 'ja', {
+    numeric: true,
+    sensitivity: 'base',
+  });
+}
+
+export function getDestinationChoiceKey(destination: string) {
+  return JSON.stringify({ destination });
+}
+
+function getDirectionChoices(choiceKey: string): string[] | null {
+  try {
+    const parsed: unknown = JSON.parse(choiceKey);
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      'directionChoices' in parsed &&
+      Array.isArray(parsed.directionChoices) &&
+      parsed.directionChoices.every((key) => typeof key === 'string')
+    ) {
+      return parsed.directionChoices;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function getDestinationFromChoiceKey(choiceKey: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(choiceKey);
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      'destination' in parsed &&
+      typeof parsed.destination === 'string'
+    ) {
+      return parsed.destination;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export function getTimetableDestination(
   timetable: BusTimetable,
-  timetableObject?: OdptBusstopPoleTimetableObject,
+  timetableObject?: OdptBusTimetableObject,
 ) {
   return (
     referenceLabel(timetableObject?.['odpt:destinationSign']) ||
     referenceLabel(
-      timetable['odpt:busstopPoleTimetableObject']?.find((item) => item['odpt:destinationSign'])
+      timetable['odpt:busTimetableObject']?.find((item) => item['odpt:destinationSign'])
         ?.['odpt:destinationSign'],
     ) ||
     '行き先情報なし'
@@ -135,10 +227,11 @@ export function getTimetableDestination(
 
 export function getTimetableRoute(
   timetable: BusTimetable,
-  timetableObject?: OdptBusstopPoleTimetableObject,
+  timetableObject?: OdptBusTimetableObject,
 ) {
-  const firstObject = timetableObject || timetable['odpt:busstopPoleTimetableObject']?.[0];
+  const firstObject = timetableObject || timetable['odpt:busTimetableObject']?.[0];
   return (
+    referenceLabel(timetable['dc:title']) ||
     referenceLabel(timetable['odpt:busroutePattern']) ||
     referenceLabel(firstObject?.['odpt:busroutePattern']) ||
     referenceLabel(timetable['odpt:busroute']) ||
@@ -163,12 +256,20 @@ export function getDepartureRoute(departure: Departure) {
   return getTimetableRoute(departure.timetable, departure.timetableObject);
 }
 
-export function getTimetableChoices(timetables: BusTimetable[]): TimetableChoice[] {
+export function getTimetableChoices(
+  timetables: BusTimetable[],
+  stopIds: readonly string[] = [],
+  stopNames: ReadonlyMap<string, string> = new Map(),
+): TimetableChoice[] {
   const choices = new Map<string, TimetableChoice>();
+  const stopIdSet = new Set(stopIds);
   for (const timetable of timetables) {
+    if (endsAtSelectedStop(timetable, stopIdSet, stopNames)) continue;
     const timetableObjects =
-      timetable['odpt:busstopPoleTimetableObject']?.filter(
-        (item) => item['odpt:departureTime'],
+      timetable['odpt:busTimetableObject']?.filter(
+        (item) =>
+          item['odpt:departureTime'] &&
+          (stopIdSet.size === 0 || stopIdSet.has(referenceId(item['odpt:busstopPole']) || '')),
       ) || [];
     for (const timetableObject of timetableObjects) {
       const destination = getTimetableDestination(timetable, timetableObject);
@@ -187,7 +288,108 @@ export function getTimetableChoices(timetables: BusTimetable[]): TimetableChoice
       });
     }
   }
-  return [...choices.values()].sort((a, b) => a.label.localeCompare(b.label, 'ja'));
+  return [...choices.values()].sort(
+    (a, b) =>
+      sortByNaturalJapanese(a.route, b.route) ||
+      sortByNaturalJapanese(a.destination, b.destination) ||
+      sortByNaturalJapanese(a.direction, b.direction),
+  );
+}
+
+export function getTimetableDirectionGroups(
+  timetables: BusTimetable[],
+  stopIds: readonly string[],
+  stopNames: ReadonlyMap<string, string>,
+): TimetableDirectionGroup[] {
+  const choices = getTimetableChoices(timetables, stopIds, stopNames);
+  const stopIdSet = new Set(stopIds);
+  const choiceByKey = new Map(choices.map((choice) => [choice.key, choice]));
+  const choicesByCommonStop = new Map<string, Set<string>>();
+
+  for (const timetable of timetables) {
+    const objects = timetable['odpt:busTimetableObject'] || [];
+    for (let index = 0; index < objects.length; index += 1) {
+      const object = objects[index];
+      if (!object['odpt:departureTime']) continue;
+      if (!stopIdSet.has(referenceId(object['odpt:busstopPole']) || '')) continue;
+
+      const choiceKey = JSON.stringify([
+        getTimetableDestination(timetable, object),
+        getTimetableRoute(timetable, object),
+        getTimetableDirection(timetable),
+      ]);
+      if (!choiceByKey.has(choiceKey)) continue;
+
+      let downstreamStopCount = 0;
+      let previousStopName: string | undefined;
+      for (const downstream of objects.slice(index + 1)) {
+        const poleId = referenceId(downstream['odpt:busstopPole']);
+        if (!poleId || stopIdSet.has(poleId)) continue;
+        const name = poleId ? stopNames.get(poleId) : undefined;
+        if (!name) continue;
+        const normalizedName = normalizeDestination(name);
+        if (previousStopName === normalizedName) continue;
+        downstreamStopCount += 1;
+        previousStopName = normalizedName;
+
+        const choicesForStop = choicesByCommonStop.get(normalizedName) || new Set<string>();
+        choicesForStop.add(choiceKey);
+        choicesByCommonStop.set(normalizedName, choicesForStop);
+        if (downstreamStopCount === MAX_SHARED_DIRECTION_STOPS) break;
+      }
+    }
+  }
+
+  const parentByChoice = new Map(choices.map((choice) => [choice.key, choice.key]));
+  const findRoot = (key: string): string => {
+    const parent = parentByChoice.get(key);
+    if (!parent || parent === key) return key;
+    const root = findRoot(parent);
+    parentByChoice.set(key, root);
+    return root;
+  };
+  const joinChoices = (keys: string[]) => {
+    const [first, ...rest] = keys;
+    if (!first) return;
+    const root = findRoot(first);
+    for (const key of rest) parentByChoice.set(findRoot(key), root);
+  };
+  for (const choicesForStop of choicesByCommonStop.values()) {
+    if (choicesForStop.size > 1) joinChoices([...choicesForStop]);
+  }
+
+  const choicesByDestination = new Map<string, string[]>();
+  for (const choice of choices) {
+    const destinationKey = normalizeDestination(choice.destination);
+    const keys = choicesByDestination.get(destinationKey) || [];
+    keys.push(choice.key);
+    choicesByDestination.set(destinationKey, keys);
+  }
+  for (const keys of choicesByDestination.values()) joinChoices(keys);
+
+  const groupsByRoot = new Map<string, TimetableChoice[]>();
+  for (const choice of choices) {
+    const root = findRoot(choice.key);
+    const group = groupsByRoot.get(root) || [];
+    group.push(choice);
+    groupsByRoot.set(root, group);
+  }
+
+  return [...groupsByRoot.values()]
+    .map((group) => {
+      const choiceKeys = group.map((choice) => choice.key).sort();
+      const destinations = [...new Set(group.map((choice) => choice.destination))];
+      const routes = [...new Set(group.map((choice) => choice.route))].sort(
+        sortByNaturalJapanese,
+      );
+      return {
+        key: JSON.stringify({ directionChoices: choiceKeys }),
+        label: destinations.join(' / '),
+        routes,
+        choiceKeys,
+      };
+    })
+    .sort((a, b) => sortByNaturalJapanese(a.label, b.label));
 }
 
 export function getDeparturesForChoice(
@@ -195,6 +397,25 @@ export function getDeparturesForChoice(
   choiceKey: string,
 ): Departure[] {
   if (choiceKey === 'all') return departures;
+  const directionChoices = getDirectionChoices(choiceKey);
+  if (directionChoices) {
+    const choiceSet = new Set(directionChoices);
+    return departures.filter(({ timetable, timetableObject }) =>
+      choiceSet.has(
+        JSON.stringify([
+          getTimetableDestination(timetable, timetableObject),
+          getTimetableRoute(timetable, timetableObject),
+          getTimetableDirection(timetable),
+        ]),
+      ),
+    );
+  }
+  const destination = getDestinationFromChoiceKey(choiceKey);
+  if (destination !== null) {
+    return departures.filter(
+      (departure) => getDepartureDestination(departure) === destination,
+    );
+  }
   return departures.filter(
     ({ timetable, timetableObject }) =>
       JSON.stringify([
@@ -218,10 +439,23 @@ function departureForTime(value: string, serviceDate: Date) {
   return departure;
 }
 
-function collectDepartures(timetables: BusTimetable[], serviceDate: Date) {
+function collectDepartures(
+  timetables: BusTimetable[],
+  serviceDate: Date,
+  stopIds: readonly string[],
+  stopNames: ReadonlyMap<string, string>,
+) {
   const departures: Departure[] = [];
+  const stopIdSet = new Set(stopIds);
   for (const timetable of timetables) {
-    for (const entry of timetable['odpt:busstopPoleTimetableObject'] || []) {
+    if (endsAtSelectedStop(timetable, stopIdSet, stopNames)) continue;
+    for (const entry of timetable['odpt:busTimetableObject'] || []) {
+      if (
+        stopIdSet.size > 0 &&
+        !stopIdSet.has(referenceId(entry['odpt:busstopPole']) || '')
+      ) {
+        continue;
+      }
       const value = entry['odpt:departureTime'];
       if (!value) continue;
       const departure = departureForTime(value, serviceDate);
@@ -231,19 +465,383 @@ function collectDepartures(timetables: BusTimetable[], serviceDate: Date) {
   return departures.sort((a, b) => a.departure.getTime() - b.departure.getTime());
 }
 
-export function getNextDepartures(
-  timetables: BusTimetable[],
+function endsAtSelectedStop(
+  timetable: BusTimetable,
+  stopIds: ReadonlySet<string>,
+  stopNames: ReadonlyMap<string, string>,
+) {
+  if (stopIds.size === 0) return false;
+  const terminalStopId = referenceId(
+    timetable['odpt:busTimetableObject']?.at(-1)?.['odpt:busstopPole'],
+  );
+  if (terminalStopId) return stopIds.has(terminalStopId);
+
+  const selectedStopNames = new Set(
+    [...stopIds]
+      .map((stopId) => stopNames.get(stopId))
+      .filter((name): name is string => Boolean(name))
+      .map(normalizeDestination),
+  );
+  return selectedStopNames.has(normalizeDestination(getTimetableDestination(timetable)));
+}
+
+function normalizeDestination(value: string) {
+  return value.normalize('NFKC').replace(/\s+/g, '').trim();
+}
+
+function serviceTimeSeconds(value: string | undefined) {
+  if (!value) return null;
+  const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  const seconds = Number(match[3] || 0);
+  if (hours > 47 || minutes > 59 || seconds > 59) return null;
+  return hours * 3600 + minutes * 60 + seconds;
+}
+
+function closestScheduledTime(value: string, reference: Date) {
+  const seconds = serviceTimeSeconds(value);
+  if (seconds === null) return null;
+  const referenceDay = new Date(reference);
+  referenceDay.setHours(0, 0, 0, 0);
+  const candidates = [-1, 0, 1].map((dayOffset) => {
+    const candidate = new Date(referenceDay);
+    candidate.setDate(candidate.getDate() + dayOffset);
+    candidate.setSeconds(candidate.getSeconds() + seconds);
+    return candidate;
+  });
+  return candidates.reduce((closest, candidate) =>
+    Math.abs(candidate.getTime() - reference.getTime()) <
+    Math.abs(closest.getTime() - reference.getTime())
+      ? candidate
+      : closest,
+  );
+}
+
+function isLiveBusFresh(bus: OdptBusRecord, now: Date) {
+  const updatedAt = Date.parse(bus['dc:date'] || '');
+  const validityGraceMs = 2 * 60_000;
+  if (
+    !Number.isFinite(updatedAt) ||
+    updatedAt > now.getTime() + 60_000 ||
+    now.getTime() - updatedAt > 5 * 60_000
+  ) {
+    return false;
+  }
+  const validUntil = Date.parse(bus['dct:valid'] || '');
+  return !Number.isFinite(validUntil) || validUntil + validityGraceMs >= now.getTime();
+}
+
+function liveBusTable(bus: OdptBusRecord, timetables: BusTimetable[], observedAt: Date) {
+  const busTimetableId = referenceId(bus['odpt:busTimetable'] ?? undefined);
+  if (busTimetableId) {
+    const exact = timetables.find(
+      (timetable) =>
+        referenceId(timetable['owl:sameAs']) === busTimetableId ||
+        timetable['@id'] === busTimetableId,
+    );
+    if (exact) return exact;
+  }
+
+  const routePatternId = referenceId(bus['odpt:busroutePattern']);
+  const fromPoleId = referenceId(bus['odpt:fromBusstopPole']);
+  if (!routePatternId || !fromPoleId) return undefined;
+
+  let closest: { timetable: BusTimetable; difference: number } | undefined;
+  for (const timetable of timetables) {
+    if (referenceId(timetable['odpt:busroutePattern']) !== routePatternId) continue;
+    const origin = timetable['odpt:busTimetableObject']?.find(
+      (item) => referenceId(item['odpt:busstopPole']) === fromPoleId,
+    );
+    const scheduledTime = origin?.['odpt:departureTime'] || origin?.['odpt:arrivalTime'];
+    const expectedTime = scheduledTime
+      ? closestScheduledTime(scheduledTime, observedAt)
+      : null;
+    if (!expectedTime) continue;
+    const difference = Math.abs(expectedTime.getTime() - observedAt.getTime());
+    if (!closest || difference < closest.difference) {
+      closest = { timetable, difference };
+    }
+  }
+  return closest && closest.difference <= 45 * 60_000 ? closest.timetable : undefined;
+}
+
+function estimateLiveArrival(
+  bus: OdptBusRecord,
+  timetable: BusTimetable,
+  stopIds: ReadonlySet<string>,
   now: Date,
-  limit = 4,
+): Departure | null {
+  const fromPoleId = referenceId(bus['odpt:fromBusstopPole']);
+  const observedAtValue = bus['odpt:fromBusstopPoleTime'];
+  const observedAt = Date.parse(observedAtValue || '');
+  if (!fromPoleId || !Number.isFinite(observedAt) || observedAt > now.getTime() + 60_000) {
+    return null;
+  }
+
+  const objects = timetable['odpt:busTimetableObject'] || [];
+  const fromIndex = objects.findIndex(
+    (item) => referenceId(item['odpt:busstopPole']) === fromPoleId,
+  );
+  if (fromIndex < 0) return null;
+  const source = objects[fromIndex];
+  const sourceSeconds = serviceTimeSeconds(
+    source['odpt:departureTime'] || source['odpt:arrivalTime'],
+  );
+  if (sourceSeconds === null) return null;
+
+  const observedDate = new Date(observedAt);
+  const candidates: { index: number; arrival: Date }[] = [];
+  for (let index = fromIndex + 1; index < objects.length; index += 1) {
+    const item = objects[index];
+    if (!stopIds.has(referenceId(item['odpt:busstopPole']) || '')) continue;
+    const targetSeconds = serviceTimeSeconds(item['odpt:arrivalTime'] || item['odpt:departureTime']);
+    if (targetSeconds === null) continue;
+    let remainingSeconds = targetSeconds - sourceSeconds;
+    while (remainingSeconds < 0) remainingSeconds += 24 * 60 * 60;
+    if (remainingSeconds > 4 * 60 * 60) continue;
+    const arrival = new Date(observedDate.getTime() + remainingSeconds * 1000);
+    if (arrival.getTime() > now.getTime()) candidates.push({ index, arrival });
+  }
+  const candidate = candidates.sort((a, b) => a.arrival.getTime() - b.arrival.getTime())[0];
+  if (!candidate) return null;
+
+  const timetableObject = { ...objects[candidate.index] };
+  return {
+    departure: candidate.arrival,
+    timetable,
+    timetableObject,
+    liveBusNumber: String(bus['odpt:busNumber'] || ''),
+    liveObservedAt: observedDate,
+    liveFromStopId: fromPoleId,
+  };
+}
+
+export function analyzeLiveArrivals(
+  buses: OdptBusRecord[],
+  timetables: BusTimetable[],
+  options: LiveArrivalOptions,
+): LiveArrivalAnalysis {
+  const { stopIds, stopNames, now } = options;
+  const stopIdSet = new Set(stopIds);
+  const normalizedStopNames = new Set(
+    stopIds
+      .map((stopId) => stopNames.get(stopId))
+      .filter((name): name is string => Boolean(name))
+      .map(normalizeDestination),
+  );
+  const predictions: Departure[] = [];
+  const seenBuses = new Set<string>();
+  const diagnostics: LiveArrivalDiagnostics = {
+    freshBuses: 0,
+    busesWithRoutePattern: 0,
+    timetableMatches: 0,
+    sourceStopMatches: 0,
+    arrivalEstimates: 0,
+    excludedTerminals: 0,
+  };
+
+  for (const bus of buses) {
+    if (!isLiveBusFresh(bus, now)) continue;
+    diagnostics.freshBuses += 1;
+    const routePatternId = referenceId(bus['odpt:busroutePattern']);
+    if (!routePatternId) continue;
+    diagnostics.busesWithRoutePattern += 1;
+    const observedAtValue = bus['odpt:fromBusstopPoleTime'];
+    const observedAtTime = Date.parse(observedAtValue || '');
+    if (!Number.isFinite(observedAtTime)) continue;
+    const observedAt = new Date(observedAtTime);
+    const timetable = liveBusTable(bus, timetables, observedAt);
+    if (!timetable) continue;
+    diagnostics.timetableMatches += 1;
+
+    const fromPoleId = referenceId(bus['odpt:fromBusstopPole']);
+    const sourceObject = timetable['odpt:busTimetableObject']?.find(
+      (item) => referenceId(item['odpt:busstopPole']) === fromPoleId,
+    );
+    if (
+      sourceObject &&
+      serviceTimeSeconds(sourceObject['odpt:departureTime'] || sourceObject['odpt:arrivalTime']) !==
+        null
+    ) {
+      diagnostics.sourceStopMatches += 1;
+    }
+
+    const prediction = estimateLiveArrival(bus, timetable, stopIdSet, now);
+    if (!prediction) continue;
+    diagnostics.arrivalEstimates += 1;
+
+    const terminalPoleId =
+      referenceId(bus['odpt:terminalBusstopPole']) ||
+      referenceId(prediction.timetable['odpt:busTimetableObject']?.at(-1)?.['odpt:busstopPole']) ||
+      referenceId(prediction.timetableObject['odpt:destinationBusstopPole']);
+    const destinationName =
+      (terminalPoleId ? stopNames.get(terminalPoleId) : undefined) ||
+      referenceLabel(prediction.timetableObject['odpt:destinationSign']);
+    const destination = normalizeDestination(
+      destinationName || '',
+    );
+    const endsAtSelectedStop = terminalPoleId
+      ? stopIdSet.has(terminalPoleId)
+      : Boolean(destination && normalizedStopNames.has(destination));
+    if (
+      endsAtSelectedStop ||
+      /(?:当駅|当停留所|当バス停).*(?:止まり|どまり)|当駅止まり/.test(destination)
+    ) {
+      diagnostics.excludedTerminals += 1;
+      continue;
+    }
+
+    const timetableObject = {
+      ...prediction.timetableObject,
+      'odpt:destinationSign':
+        destinationName ||
+        prediction.timetableObject['odpt:destinationSign'] ||
+        prediction.timetable['dc:title'],
+    };
+    const busNumber = prediction.liveBusNumber || bus['@id'] || '';
+    const uniqueKey = busNumber || `${routePatternId}|${observedAtValue}`;
+    if (seenBuses.has(uniqueKey)) continue;
+    seenBuses.add(uniqueKey);
+    predictions.push({ ...prediction, timetableObject });
+  }
+
+  return {
+    predictions: predictions.sort(
+      (a, b) =>
+        a.departure.getTime() - b.departure.getTime() ||
+        (a.liveBusNumber || '').localeCompare(b.liveBusNumber || '', 'ja', {
+          numeric: true,
+        }),
+    ),
+    diagnostics,
+  };
+}
+
+export function getLiveArrivalPredictions(
+  buses: OdptBusRecord[],
+  timetables: BusTimetable[],
+  options: LiveArrivalOptions,
 ): Departure[] {
-  return collectDepartures(timetables, now)
-    .filter(({ departure }) => departure.getTime() >= now.getTime())
-    .slice(0, limit);
+  return analyzeLiveArrivals(buses, timetables, options).predictions;
 }
 
 export function getTimetableDepartures(
   timetables: BusTimetable[],
   serviceDate: Date,
+  stopIds: readonly string[] = [],
+  stopNames: ReadonlyMap<string, string> = new Map(),
 ): Departure[] {
-  return collectDepartures(timetables, serviceDate);
+  return collectDepartures(timetables, serviceDate, stopIds, stopNames);
+}
+
+export function getUpcomingTimetableDepartures(
+  departures: Departure[],
+  now: Date,
+  limit = 3,
+): Departure[] {
+  if (limit <= 0) return [];
+  const candidates: Departure[] = [];
+  for (const departure of departures) {
+    if (departure.departure >= now) {
+      candidates.push(departure);
+      continue;
+    }
+    if (now.getHours() < 22 || departure.departure.getHours() >= 6) continue;
+    const tomorrow = new Date(departure.departure);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    candidates.push({ ...departure, departure: tomorrow });
+  }
+  return candidates
+    .sort((a, b) => a.departure.getTime() - b.departure.getTime())
+    .slice(0, limit);
+}
+
+export function getDepartureItinerary(
+  departure: Departure,
+  stopNames: ReadonlyMap<string, string>,
+): ItineraryStop[] {
+  const objects = departure.timetable['odpt:busTimetableObject'] || [];
+  const selectedStopId = referenceId(departure.timetableObject['odpt:busstopPole']);
+  const selectedIndex = objects.findIndex(
+    (item) => referenceId(item['odpt:busstopPole']) === selectedStopId,
+  );
+  if (selectedIndex < 0) return [];
+
+  const liveFromIndex = departure.liveFromStopId
+    ? objects.findIndex(
+        (item) => referenceId(item['odpt:busstopPole']) === departure.liveFromStopId,
+      )
+    : -1;
+  const includeLiveSource =
+    Boolean(departure.liveObservedAt) &&
+    liveFromIndex >= 0 &&
+    liveFromIndex < selectedIndex;
+  const sourceSeconds = includeLiveSource
+    ? serviceTimeSeconds(
+      objects[liveFromIndex]['odpt:departureTime'] ||
+        objects[liveFromIndex]['odpt:arrivalTime'],
+    )
+    : null;
+  const selectedSeconds = serviceTimeSeconds(
+    objects[selectedIndex]['odpt:arrivalTime'] ||
+      objects[selectedIndex]['odpt:departureTime'],
+  );
+  const itinerary: ItineraryStop[] = [];
+
+  for (let index = 0; index < objects.length; index += 1) {
+    const item = objects[index];
+    const stopId = referenceId(item['odpt:busstopPole']);
+    if (!stopId) continue;
+
+    let time: Date | null = null;
+    let timeLabel = item['odpt:arrivalTime'] ? '到着予定' : '発車予定';
+    if (includeLiveSource && index === liveFromIndex) {
+      time = departure.liveObservedAt || null;
+      timeLabel = '通過実績';
+    } else if (index === selectedIndex) {
+      time = departure.departure;
+      timeLabel = departure.liveObservedAt ? '到着予測' : '発車予定';
+    } else {
+      const itemSeconds = serviceTimeSeconds(
+        item['odpt:arrivalTime'] || item['odpt:departureTime'],
+      );
+      const useLiveSourceAnchor =
+        includeLiveSource && index > liveFromIndex && index < selectedIndex;
+      const anchorIndex = useLiveSourceAnchor ? liveFromIndex : selectedIndex;
+      const anchorSeconds =
+        useLiveSourceAnchor
+          ? sourceSeconds
+          : selectedSeconds;
+      const anchorTime =
+        useLiveSourceAnchor
+          ? departure.liveObservedAt
+          : departure.departure;
+      if (itemSeconds !== null && anchorSeconds !== null && anchorTime) {
+        let offsetSeconds = itemSeconds - anchorSeconds;
+        if (index < anchorIndex) {
+          while (offsetSeconds >= 0) offsetSeconds -= 24 * 60 * 60;
+        } else {
+          while (offsetSeconds < 0) offsetSeconds += 24 * 60 * 60;
+        }
+        if (Math.abs(offsetSeconds) <= 4 * 60 * 60) {
+          time = new Date(anchorTime.getTime() + offsetSeconds * 1000);
+        }
+      }
+    }
+
+    itinerary.push({
+      id: `${stopId}-${index}`,
+      stopId,
+      name:
+        stopNames.get(stopId) ||
+        stopId.split(/[.:/]/).filter(Boolean).pop()?.replace(/_/g, ' ') ||
+        '名称不明のバス停',
+      time,
+      timeLabel,
+      isSelectedStop: index === selectedIndex,
+    });
+  }
+  return itinerary;
 }

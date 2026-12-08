@@ -1,6 +1,7 @@
 import type {
+  OdptBusRecord,
   OdptBusStopRecord,
-  OdptBusstopPoleTimetableRecord,
+  OdptBusTimetableRecord,
   OdptCalendar,
   OdptIdentifier,
   OdptReference,
@@ -10,23 +11,33 @@ const API_BASE = 'https://api.odpt.org/api/v4';
 const OPERATOR_ID = 'odpt.Operator:SeibuBus';
 const STOPS_CACHE_TTL = 6 * 60 * 60 * 1000;
 const TIMETABLE_CACHE_TTL = 15 * 60 * 1000;
+const LIVE_BUS_CACHE_TTL = 15 * 1000;
 const BUS_STOP_POLE_ID_PATTERN = /^odpt\.BusstopPole:[^\s/?#|]+$/;
+const BUS_ROUTE_PATTERN_ID_PATTERN = /^odpt\.BusroutePattern:[^\s/?#|]+$/;
+const CALENDAR_SUFFIXES: Record<OdptCalendar, readonly string[]> = {
+  'odpt.Calendar:Weekday': ['Weekday', 'WeekdaySaturday', 'WeekdayHoliday', 'Everyday'],
+  'odpt.Calendar:Saturday': ['Saturday', 'SaturdayHoliday', 'WeekdaySaturday', 'Everyday'],
+  'odpt.Calendar:Holiday': ['Holiday', 'Sunday', 'SaturdayHoliday', 'WeekdayHoliday', 'Everyday'],
+};
 
-type OdptEndpoint = 'odpt:BusstopPole' | 'odpt:BusstopPoleTimetable';
+type OdptEndpoint = 'odpt:BusstopPole' | 'odpt:BusTimetable' | 'odpt:Bus';
 
 export interface BusStop {
   id: string;
   idAliases: string[];
+  routePatternIds: string[];
   name: string;
   kana: string;
   latitude: number;
   longitude: number;
 }
 
-export type BusTimetable = OdptBusstopPoleTimetableRecord;
+export type BusTimetable = OdptBusTimetableRecord;
 
 let stopsCache: { expiresAt: number; items: BusStop[] } | null = null;
 let stopsRequest: Promise<BusStop[]> | null = null;
+let liveBusCache: { expiresAt: number; items: OdptBusRecord[] } | null = null;
+let liveBusRequest: Promise<OdptBusRecord[]> | null = null;
 const timetableCache = new Map<string, { expiresAt: number; items: BusTimetable[] }>();
 const timetableRequests = new Map<string, Promise<BusTimetable[]>>();
 
@@ -115,6 +126,12 @@ function assertBusStopPoleId(stopId: string): void {
   }
 }
 
+function assertBusRoutePatternId(routePatternId: string): void {
+  if (!BUS_ROUTE_PATTERN_ID_PATTERN.test(routePatternId)) {
+    throw new Error(`不正な系統パターンIDです: ${routePatternId || '(empty)'}`);
+  }
+}
+
 function isBusStopPoleId(value: string): boolean {
   return BUS_STOP_POLE_ID_PATTERN.test(value);
 }
@@ -126,6 +143,13 @@ function toFiniteNumber(value: number | string | undefined) {
 
 function referenceId(reference: OdptReference | undefined): string | undefined {
   return typeof reference === 'string' ? reference : reference?.['@id'];
+}
+
+function firstReferenceId(
+  reference: OdptReference | OdptReference[] | undefined,
+): string[] {
+  const values = Array.isArray(reference) ? reference : reference ? [reference] : [];
+  return values.map(referenceId).filter((value): value is string => Boolean(value));
 }
 
 function identifierValues(value: OdptIdentifier | OdptIdentifier[] | undefined): string[] {
@@ -153,6 +177,7 @@ function mapStop(record: OdptBusStopRecord): BusStop | null {
   return {
     id,
     idAliases: identifiers.filter((identifier) => identifier !== id),
+    routePatternIds: firstReferenceId(record['odpt:busroutePattern']),
     name: record['odpt:busstopPoleTitle'] || record['odpt:busstopPoleName'] || record['dc:title'] || '',
     kana: record['odpt:busstopPoleTitleKana'] || record['odpt:busstopPoleNameKana'] || '',
     latitude,
@@ -179,28 +204,45 @@ export async function getBusStops(forceRefresh = false): Promise<BusStop[]> {
   return request;
 }
 
-export async function getBusTimetables(
-  stopId: string,
-  calendar: OdptCalendar,
+export async function getLiveBuses(forceRefresh = false): Promise<OdptBusRecord[]> {
+  if (liveBusRequest) return liveBusRequest;
+  if (!forceRefresh && liveBusCache && liveBusCache.expiresAt > Date.now()) {
+    return liveBusCache.items;
+  }
+  const request = fetchRecords<OdptBusRecord>(
+    makeUrl('odpt:Bus', { 'odpt:operator': OPERATOR_ID }),
+    'リアルタイム運行情報',
+  )
+    .then((items) => {
+      liveBusCache = { expiresAt: Date.now() + LIVE_BUS_CACHE_TTL, items };
+      return items;
+    })
+    .finally(() => {
+      if (liveBusRequest === request) liveBusRequest = null;
+    });
+  liveBusRequest = request;
+  return request;
+}
+
+async function getTimetablesForRoutePattern(
+  routePatternId: string,
   forceRefresh = false,
 ): Promise<BusTimetable[]> {
-  assertBusStopPoleId(stopId);
-  const cacheKey = `${stopId}|${calendar}`;
+  assertBusRoutePatternId(routePatternId);
+  const cacheKey = routePatternId;
+  const pending = timetableRequests.get(cacheKey);
+  if (pending) return pending;
   const cached = timetableCache.get(cacheKey);
   if (!forceRefresh && cached && cached.expiresAt > Date.now()) return cached.items;
-  const pending = timetableRequests.get(cacheKey);
-  if (!forceRefresh && pending) return pending;
 
   const request = fetchRecords<BusTimetable>(
-    makeUrl('odpt:BusstopPoleTimetable', {
+    makeUrl('odpt:BusTimetable', {
       'odpt:operator': OPERATOR_ID,
-      'odpt:busstopPole': stopId,
-      'odpt:calendar': calendar,
+      'odpt:busroutePattern': routePatternId,
     }),
     '時刻表',
   )
     .then((items) => {
-      // ODPT applies the requested pole and calendar filters; JSON-LD aliases may not match literally.
       timetableCache.set(cacheKey, {
         expiresAt: Date.now() + TIMETABLE_CACHE_TTL,
         items,
@@ -214,22 +256,59 @@ export async function getBusTimetables(
   return request;
 }
 
+function matchesCalendar(record: BusTimetable, calendar: OdptCalendar): boolean {
+  const id = referenceId(record['odpt:calendar']);
+  if (!id) return false;
+  const suffix = id.split(/[.:]/).pop();
+  return suffix !== undefined && CALENDAR_SUFFIXES[calendar].includes(suffix);
+}
+
+function destinationName(record: BusTimetable): string | undefined {
+  const lastStop = record['odpt:busTimetableObject']?.at(-1);
+  const poleId = referenceId(lastStop?.['odpt:busstopPole']);
+  const stopName = stopsCache?.items.find((stop) => stop.id === poleId)?.name;
+  return stopName || lastStop?.['odpt:note']?.split(':')[0] || record['dc:title'];
+}
+
 export async function getBusTimetablesForStops(
   stopIds: string[],
+  routePatternIds: string[],
   calendar: OdptCalendar,
+  forceRefresh = false,
 ): Promise<BusTimetable[]> {
-  if (stopIds.length === 0) return [];
+  const uniqueStopIds = [...new Set(stopIds)];
+  const uniqueRoutePatternIds = [...new Set(routePatternIds)];
+  if (uniqueStopIds.length === 0 || uniqueRoutePatternIds.length === 0) return [];
+  uniqueStopIds.forEach(assertBusStopPoleId);
+  uniqueRoutePatternIds.forEach(assertBusRoutePatternId);
+
   const records = await Promise.all(
-    [...new Set(stopIds)].map((stopId) => getBusTimetables(stopId, calendar)),
+    uniqueRoutePatternIds.map((routePatternId) =>
+      getTimetablesForRoutePattern(routePatternId, forceRefresh),
+    ),
   );
+  const stopIdSet = new Set(uniqueStopIds);
   const uniqueRecords = new Map<string, BusTimetable>();
-  records
-    .flat()
-    .forEach((record) =>
-      uniqueRecords.set(
-        referenceId(record['owl:sameAs']) || record['@id'] || JSON.stringify(record),
-        record,
-      ),
+  for (const record of records.flat()) {
+    if (!matchesCalendar(record, calendar)) continue;
+    const timetableObjects = record['odpt:busTimetableObject'] || [];
+    const matchingObjects = timetableObjects.filter((item) =>
+      stopIdSet.has(referenceId(item['odpt:busstopPole']) || ''),
     );
+    if (matchingObjects.length === 0) continue;
+
+    const destination = destinationName(record);
+    const matchingTimetable: BusTimetable = {
+      ...record,
+      'odpt:busTimetableObject': timetableObjects.map((item) =>
+        matchingObjects.includes(item) && !item['odpt:destinationSign']
+          ? { ...item, 'odpt:destinationSign': destination }
+          : item,
+      ),
+    };
+    const id =
+      referenceId(record['owl:sameAs']) || record['@id'] || JSON.stringify(record);
+    uniqueRecords.set(id, matchingTimetable);
+  }
   return [...uniqueRecords.values()];
 }

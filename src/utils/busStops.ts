@@ -10,6 +10,7 @@ export interface BusStopGroup {
   latitude: number;
   longitude: number;
   poleIds: string[];
+  routePatternIds: string[];
   poles: BusStop[];
 }
 
@@ -52,6 +53,7 @@ export function groupBusStops(stops: BusStop[]): BusStopGroup[] {
         latitude: poles.reduce((sum, pole) => sum + pole.latitude, 0) / poles.length,
         longitude: poles.reduce((sum, pole) => sum + pole.longitude, 0) / poles.length,
         poleIds: sortedPoles.map((pole) => pole.id),
+        routePatternIds: [...new Set(poles.flatMap((pole) => pole.routePatternIds))],
         poles: sortedPoles,
       };
     });
