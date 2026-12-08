@@ -98,7 +98,13 @@ jobs:
           echo "Verified LiveActivityModule.swift is compiled into $module_name (Widget module: $widget_module_name)."
 
       - name: Build unsigned Release app for iOS devices
+        env:
+          EXPO_PUBLIC_ODPT_API_KEY: ${{ secrets.EXPO_PUBLIC_ODPT_API_KEY }}
         run: |
+          if [[ -z "$EXPO_PUBLIC_ODPT_API_KEY" ]]; then
+            echo "::error::EXPO_PUBLIC_ODPT_API_KEY is empty; refusing to build an IPA without ODPT credentials."
+            exit 1
+          fi
           workspace="$(find ios -maxdepth 2 -type d -name '*.xcworkspace' -not -path '*/Pods/*' -print -quit)"
           project="$(find ios -maxdepth 2 -type d -name '*.xcodeproj' -not -path '*/Pods/*' -print -quit)"
 
@@ -162,6 +168,8 @@ jobs:
             build
 
       - name: Package app as unsigned IPA
+        env:
+          EXPO_PUBLIC_ODPT_API_KEY: ${{ secrets.EXPO_PUBLIC_ODPT_API_KEY }}
         run: |
           app_products="ios/build/DerivedData/Build/Products/Release-iphoneos"
           app_path="$(find "$app_products" -maxdepth 1 -type d -name '*.app' -print -quit)"
@@ -169,6 +177,26 @@ jobs:
             echo "::error::No iOS app bundle was produced in $app_products."
             exit 1
           fi
+
+          bundle_path="$app_path/main.jsbundle"
+          if [[ -z "$EXPO_PUBLIC_ODPT_API_KEY" ]]; then
+            echo "::error::EXPO_PUBLIC_ODPT_API_KEY is empty during IPA verification."
+            exit 1
+          fi
+          if [[ ! -f "$bundle_path" ]]; then
+            echo "::error::The Release app does not contain main.jsbundle."
+            exit 1
+          fi
+          node -e '
+          const fs = require("node:fs");
+          const bundlePath = process.argv[1];
+          const apiKey = process.env.EXPO_PUBLIC_ODPT_API_KEY;
+          if (!apiKey || !fs.readFileSync(bundlePath).includes(apiKey)) {
+            console.error("The configured ODPT API key was not found in the Release JavaScript bundle.");
+            process.exit(1);
+          }
+          console.log("Verified ODPT API key is embedded in the Release JavaScript bundle (value not logged).");
+          ' "$bundle_path"
 
           staging_dir="$(mktemp -d)"
           mkdir -p "$staging_dir/Payload"

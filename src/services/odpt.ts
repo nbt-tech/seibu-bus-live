@@ -9,6 +9,9 @@ const API_BASE = 'https://api.odpt.org/api/v4';
 const OPERATOR_ID = 'odpt.Operator:SeibuBus';
 const STOPS_CACHE_TTL = 6 * 60 * 60 * 1000;
 const TIMETABLE_CACHE_TTL = 15 * 60 * 1000;
+const BUS_STOP_POLE_ID_PATTERN = /^odpt\.BusstopPole:[^\s/?#|]+$/;
+
+type OdptEndpoint = 'odpt:BusstopPole' | 'odpt:BusTimetable';
 
 export interface BusStop {
   id: string;
@@ -26,36 +29,88 @@ const timetableCache = new Map<string, { expiresAt: number; items: BusTimetable[
 const timetableRequests = new Map<string, Promise<BusTimetable[]>>();
 
 function apiKey() {
-  const key = process.env.EXPO_PUBLIC_ODPT_API_KEY;
+  const key = process.env.EXPO_PUBLIC_ODPT_API_KEY?.trim();
   if (!key || key === 'your_odpt_api_key_here') {
     throw new Error('ODPT APIキーが設定されていません。.env の EXPO_PUBLIC_ODPT_API_KEY を確認してください。');
   }
   return key;
 }
 
-function makeUrl(path: string, params: Record<string, string>) {
-  const url = new URL(`${API_BASE}/${path}`);
+function makeUrl(endpoint: OdptEndpoint, params: Record<string, string>) {
+  const url = new URL(`${API_BASE}/${endpoint}`);
   Object.entries({ ...params, 'acl:consumerKey': apiKey() }).forEach(([key, value]) => {
     url.searchParams.set(key, value);
   });
   return url.toString();
 }
 
+function diagnosticUrl(url: string) {
+  const safeUrl = new URL(url);
+  if (safeUrl.searchParams.has('acl:consumerKey')) {
+    safeUrl.searchParams.set('acl:consumerKey', '[REDACTED]');
+  }
+  return safeUrl.toString();
+}
+
+function redactApiKey(value: string, url: string) {
+  const key = new URL(url).searchParams.get('acl:consumerKey');
+  if (!key) return value;
+  const encodedKey = new URLSearchParams({ key }).toString().slice('key='.length);
+  return [key, encodeURIComponent(key), encodedKey].reduce(
+    (result, candidate) => result.split(candidate).join('[REDACTED]'),
+    value,
+  );
+}
+
+function diagnosticBody(body: string, url: string) {
+  const trimmedBody = redactApiKey(body, url).trim();
+  return trimmedBody
+    ? trimmedBody.slice(0, 2000) + (trimmedBody.length > 2000 ? '…' : '')
+    : '(empty response body)';
+}
+
 async function fetchRecords<T>(url: string, label: string): Promise<T[]> {
   let response: Response;
   try {
     response = await fetch(url);
-  } catch {
-    throw new Error(`${label}に接続できません。通信環境を確認してください。`);
+  } catch (error) {
+    const detail = redactApiKey(error instanceof Error ? error.message : String(error), url);
+    throw new Error(
+      `${label}に接続できません。\nURL: ${diagnosticUrl(url)}\n詳細: ${detail}`,
+    );
   }
+  const body = await response.text();
   if (!response.ok) {
-    throw new Error(`${label}の取得に失敗しました (HTTP ${response.status})。`);
+    throw new Error(
+      `${label}の取得に失敗しました (HTTP ${response.status})。\n` +
+        `URL: ${diagnosticUrl(url)}\nODPT応答: ${diagnosticBody(body, url)}`,
+    );
   }
-  const payload: unknown = await response.json();
+  let payload: unknown;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    throw new Error(
+      `${label}の応答をJSONとして解析できません。\n` +
+        `URL: ${diagnosticUrl(url)}\n応答: ${diagnosticBody(body, url)}`,
+    );
+  }
   if (!Array.isArray(payload)) {
-    throw new Error(`${label}の応答形式が正しくありません。`);
+    throw new Error(
+      `${label}の応答形式が正しくありません。\n` +
+        `URL: ${diagnosticUrl(url)}\n応答: ${diagnosticBody(body, url)}`,
+    );
   }
   return payload as T[];
+}
+
+function assertBusStopPoleId(stopId: string): void {
+  if (!BUS_STOP_POLE_ID_PATTERN.test(stopId)) {
+    throw new Error(
+      `不正なバス停IDです: ${stopId || '(empty)'}。` +
+        'ODPTの「odpt.BusstopPole:…」形式である必要があります。',
+    );
+  }
 }
 
 function toFiniteNumber(value: number | string | undefined) {
@@ -121,6 +176,7 @@ export async function getBusTimetables(
   calendar: OdptCalendar,
   forceRefresh = false,
 ): Promise<BusTimetable[]> {
+  assertBusStopPoleId(stopId);
   const cacheKey = `${stopId}|${calendar}`;
   const cached = timetableCache.get(cacheKey);
   if (!forceRefresh && cached && cached.expiresAt > Date.now()) return cached.items;
@@ -156,6 +212,7 @@ export async function getBusTimetablesForStops(
   stopIds: string[],
   calendar: OdptCalendar,
 ): Promise<BusTimetable[]> {
+  if (stopIds.length === 0) return [];
   const records = await Promise.all(
     [...new Set(stopIds)].map((stopId) => getBusTimetables(stopId, calendar)),
   );

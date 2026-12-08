@@ -654,7 +654,9 @@ export default function App() {
                   )}
                   {timetableError && (
                     <View style={styles.errorBox}>
-                      <Text style={styles.errorText}>{timetableError}</Text>
+                      <Text selectable style={styles.errorText}>
+                        {timetableError}
+                      </Text>
                       <Pressable
                         onPress={() => {
                           const stop = selectedStop;
