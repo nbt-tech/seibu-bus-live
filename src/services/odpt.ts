@@ -128,13 +128,6 @@ function referenceId(reference: OdptReference | undefined): string | undefined {
   return typeof reference === 'string' ? reference : reference?.['@id'];
 }
 
-function firstReferenceId(
-  reference: OdptReference | OdptReference[] | undefined,
-): string[] {
-  const values = Array.isArray(reference) ? reference : reference ? [reference] : [];
-  return values.map(referenceId).filter((value): value is string => Boolean(value));
-}
-
 function identifierValues(value: OdptIdentifier | OdptIdentifier[] | undefined): string[] {
   const values = Array.isArray(value) ? value : value ? [value] : [];
   return values
@@ -186,16 +179,6 @@ export async function getBusStops(forceRefresh = false): Promise<BusStop[]> {
   return request;
 }
 
-function isCalendar(record: BusTimetable, calendar: OdptCalendar) {
-  const value = record['odpt:calendar'];
-  return (typeof value === 'string' ? value : value?.['@id']) === calendar;
-}
-
-function servesStop(record: BusTimetable, stopId: string) {
-  const stopIds = firstReferenceId(record['odpt:busstopPole']);
-  return stopIds.length === 0 || stopIds.includes(stopId);
-}
-
 export async function getBusTimetables(
   stopId: string,
   calendar: OdptCalendar,
@@ -216,10 +199,8 @@ export async function getBusTimetables(
     }),
     '時刻表',
   )
-    .then((records) =>
-      records.filter((record) => isCalendar(record, calendar) && servesStop(record, stopId)),
-    )
     .then((items) => {
+      // ODPT applies the requested pole and calendar filters; JSON-LD aliases may not match literally.
       timetableCache.set(cacheKey, {
         expiresAt: Date.now() + TIMETABLE_CACHE_TTL,
         items,

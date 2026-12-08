@@ -257,6 +257,27 @@ export default function App() {
     () => (selectedStop ? getTimetableDepartures(timetables, serviceDate) : []),
     [selectedStop, serviceDate, timetables],
   );
+  const timetableDiagnostics = useMemo(() => {
+    let timetableObjects = 0;
+    let departureTimes = 0;
+    const calendars = new Set<string>();
+
+    for (const timetable of timetables) {
+      const calendar = timetable['odpt:calendar'];
+      if (typeof calendar === 'string') calendars.add(calendar);
+      else if (calendar?.['@id']) calendars.add(calendar['@id']);
+
+      const objects = timetable['odpt:busstopPoleTimetableObject'] || [];
+      timetableObjects += objects.length;
+      departureTimes += objects.filter((item) => Boolean(item['odpt:departureTime'])).length;
+    }
+
+    return {
+      timetableObjects,
+      departureTimes,
+      calendars: [...calendars].join(', ') || 'なし',
+    };
+  }, [timetables]);
   const filteredDepartures = useMemo(
     () => getDeparturesForChoice(timetableDepartures, selectedRouteKey),
     [selectedRouteKey, timetableDepartures],
@@ -699,12 +720,17 @@ export default function App() {
                       <Text style={styles.noDeparturesTitle}>
                         {selectedView === 'timetable'
                           ? '時刻表が見つかりません'
-                          : 'この曜日区分の発車はありません'}
+                          : timetableDepartures.length > 0
+                            ? '本日このあとの発車はありません'
+                            : 'この曜日区分の発車はありません'}
                       </Text>
                       <Text style={styles.stateText}>
                         {selectedView === 'timetable'
                           ? '曜日区分や方面を切り替えてご確認ください'
                           : '時刻表だけの表示で本日の全便を確認できます'}
+                      </Text>
+                      <Text selectable style={styles.stateText}>
+                        {`診断: ODPT ${timetables.length}件 / 時刻表object ${timetableDiagnostics.timetableObjects}件 / 発車時刻 ${timetableDiagnostics.departureTimes}件 / calendar ${timetableDiagnostics.calendars}`}
                       </Text>
                     </View>
                   )}
