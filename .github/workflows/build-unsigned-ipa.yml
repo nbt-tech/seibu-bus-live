@@ -59,12 +59,25 @@ jobs:
             exit 1
           fi
           if ! grep -Fq 'LiveActivityModule.swift in Sources' "$pod_project_file"; then
-            echo "::error::LiveActivityModule.swift is not in the SeibuBusLiveActivity Pod Sources build phase."
+            echo "::error::LiveActivityModule.swift is not in the SeibuBusLiveActivityExpoModule Pod Sources build phase."
             exit 1
           fi
-          pod_build_settings="$(xcodebuild -project "$pod_project" -target SeibuBusLiveActivity -configuration Release -showBuildSettings)"
+          provider="$(find 'ios/Pods/Target Support Files' -name ExpoModulesProvider.swift -type f -print -quit)"
+          if [[ -z "$provider" ]]; then
+            echo "::error::CocoaPods did not generate ExpoModulesProvider.swift."
+            exit 1
+          fi
+          if ! grep -Fq 'import SeibuBusLiveActivityExpoModule' "$provider"; then
+            echo "::error::ExpoModulesProvider.swift does not import SeibuBusLiveActivityExpoModule."
+            exit 1
+          fi
+          if ! grep -Fq 'LiveActivityModule.self' "$provider"; then
+            echo "::error::ExpoModulesProvider.swift does not register LiveActivityModule."
+            exit 1
+          fi
+          pod_build_settings="$(xcodebuild -project "$pod_project" -target SeibuBusLiveActivityExpoModule -configuration Release -showBuildSettings)"
           if ! grep -Fq 'DEFINES_MODULE = YES' <<< "$pod_build_settings"; then
-            echo "::error::SeibuBusLiveActivity Pod does not define an importable Swift module."
+            echo "::error::SeibuBusLiveActivityExpoModule Pod does not define an importable Swift module."
             exit 1
           fi
           expected_module_name="$(node -p "require('./modules/live-activity/expo-module.config.json').apple.swiftModuleName")"
@@ -77,7 +90,12 @@ jobs:
             echo "::error::CocoaPods module name '${module_name:-<not set>}' does not match Expo autolinking module '$expected_module_name'."
             exit 1
           fi
-          echo "Verified LiveActivityModule.swift is compiled into the importable SeibuBusLiveActivity module."
+          widget_module_name="$(node -p "require('./targets/widget/expo-target.config.js').name")"
+          if [[ "$module_name" == "$widget_module_name" ]]; then
+            echo "::error::Expo Pod and Widget Extension use the same Swift module name '$module_name'."
+            exit 1
+          fi
+          echo "Verified LiveActivityModule.swift is compiled into $module_name (Widget module: $widget_module_name)."
 
       - name: Build unsigned Release app for iOS devices
         run: |
