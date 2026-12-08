@@ -4,13 +4,17 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   Alert,
+  Dimensions,
   FlatList,
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   RefreshControl,
   SafeAreaView,
+  Share,
   ScrollView,
   StyleSheet,
   Text,
@@ -47,6 +51,7 @@ import { distanceInMeters } from './src/utils/distance';
 import { groupBusStops, type BusStopGroup } from './src/utils/busStops';
 import type { OdptBusRecord, OdptCalendar, OdptReference } from './src/types/odpt';
 import * as LiveActivity from './modules/live-activity';
+import { exportDiagnosticLog, recordDiagnostic } from './src/services/diagnostics';
 
 const FAVORITES_KEY = '@seibu-bus-live/favorites';
 const WALKING_METERS_PER_MINUTE = 80;
@@ -198,6 +203,11 @@ function isDuplicateTimetablePrediction(prediction: Departure, scheduled: Depart
   );
 }
 
+function isRealtimeScheduleDuplicate(left: Departure, right: Departure) {
+  return Boolean(left.liveObservedAt) !== Boolean(right.liveObservedAt) &&
+    isDuplicateTimetablePrediction(left, right);
+}
+
 export default function App() {
   const [stops, setStops] = useState<BusStop[]>([]);
   const [favorites, setFavorites] = useState<string[]>([]);
@@ -229,6 +239,16 @@ export default function App() {
   const [liveBusUpdatedAt, setLiveBusUpdatedAt] = useState<Date | null>(null);
   const [now, setNow] = useState(() => new Date());
   const [liveActivityActive, setLiveActivityActive] = useState(false);
+  const [liveActivityDepartureTimestamp, setLiveActivityDepartureTimestamp] = useState<
+    number | null
+  >(null);
+  const mainModalTranslation = useRef(new Animated.ValueXY()).current;
+  const routeModalTranslation = useRef(new Animated.ValueXY()).current;
+  const [mainModalHeight, setMainModalHeight] = useState(0);
+  const [routeModalHeight, setRouteModalHeight] = useState(0);
+  const { width: windowWidth, height: windowHeight } = Dimensions.get('window');
+  const mainDismissDistance = mainModalHeight || windowHeight;
+  const routeDismissDistance = routeModalHeight || windowHeight;
   const serviceCalendar = getCalendarForDate(now);
   const isCurrentCalendar = selectedCalendar === serviceCalendar;
   const activeView = isCurrentCalendar ? selectedView : 'timetable';
@@ -242,10 +262,14 @@ export default function App() {
   const loadStops = useCallback(async (force = false) => {
     setLoadError(null);
     setLoadingStops(true);
+    recordDiagnostic('stops.load.started', { force });
     try {
-      setStops(await getBusStops(force));
+      const items = await getBusStops(force);
+      setStops(items);
+      recordDiagnostic('stops.load.succeeded', { count: items.length, force });
     } catch (error) {
       setLoadError(error instanceof Error ? error.message : 'バス停を取得できませんでした');
+      recordDiagnostic('stops.load.failed', { error });
     } finally {
       setLoadingStops(false);
       setRefreshing(false);
@@ -276,7 +300,15 @@ export default function App() {
       if (timetableResult.status === 'fulfilled') {
         setTimetables(timetableResult.value);
         setTimetableError(null);
+        recordDiagnostic('timetable.refresh.succeeded', {
+          stop: stopName(stop),
+          count: timetableResult.value.length,
+        });
       } else {
+        recordDiagnostic('timetable.refresh.failed', {
+          stop: stopName(stop),
+          error: timetableResult.reason,
+        });
         setTimetableError(
           timetableResult.reason instanceof Error
             ? timetableResult.reason.message
@@ -289,8 +321,16 @@ export default function App() {
           setLiveBuses(liveBusResult.value);
           setLiveBusUpdatedAt(new Date());
           setLiveBusError(null);
+          recordDiagnostic('live_buses.refresh.succeeded', {
+            stop: stopName(stop),
+            count: liveBusResult.value.length,
+          });
         }
       } else {
+        recordDiagnostic('live_buses.refresh.failed', {
+          stop: stopName(stop),
+          error: liveBusResult.reason,
+        });
         setLiveBusError(
           liveBusResult.reason instanceof Error
             ? liveBusResult.reason.message
@@ -315,6 +355,7 @@ export default function App() {
         }
       })
       .catch((error: unknown) => {
+        recordDiagnostic('favorites.load.failed', { error });
         console.warn('お気に入りを読み込めませんでした', error);
       });
 
@@ -325,6 +366,7 @@ export default function App() {
         if (!active) return;
         if (permission.status !== 'granted') {
           setLocationMessage('位置情報なし');
+          recordDiagnostic('location.permission_denied', { status: permission.status });
           return;
         }
         const current = await Location.getCurrentPositionAsync({
@@ -336,8 +378,11 @@ export default function App() {
           longitude: current.coords.longitude,
         });
         setLocationMessage(null);
-      } catch {
-        if (active) setLocationMessage('現在地を取得できません');
+      } catch (error) {
+        if (active) {
+          setLocationMessage('現在地を取得できません');
+          recordDiagnostic('location.load.failed', { error });
+        }
       }
     })();
 
@@ -373,8 +418,12 @@ export default function App() {
   }, [favorites, stops]);
 
   useEffect(() => {
-    const timer = setInterval(() => setNow(new Date()), 1000);
+    const timer = setInterval(() => setNow(new Date()), 15_000);
     return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    recordDiagnostic('app.started');
   }, []);
 
   useEffect(() => {
@@ -387,16 +436,30 @@ export default function App() {
     setLoadingTimetable(true);
     setTimetableError(null);
     setTimetables([]);
+    recordDiagnostic('timetable.load.started', {
+      stop: stopName(selectedStop),
+      calendar: selectedCalendar,
+    });
     void getBusTimetablesForStops(
       selectedStop.poleIds,
       selectedStop.routePatternIds,
       selectedCalendar,
     )
       .then((items) => {
-        if (active) setTimetables(items);
+        if (active) {
+          setTimetables(items);
+          recordDiagnostic('timetable.load.succeeded', {
+            stop: stopName(selectedStop),
+            count: items.length,
+          });
+        }
       })
       .catch((error: unknown) => {
         if (active) {
+          recordDiagnostic('timetable.load.failed', {
+            stop: stopName(selectedStop),
+            error,
+          });
           setTimetableError(
             error instanceof Error ? error.message : '時刻表を取得できませんでした',
           );
@@ -433,8 +496,16 @@ export default function App() {
         setLiveBuses(items);
         setLiveBusUpdatedAt(new Date());
         setLiveBusError(null);
+        recordDiagnostic('live_buses.refresh.succeeded', {
+          stop: stopName(selectedStop),
+          count: items.length,
+        });
       } catch (error) {
         if (active) {
+          recordDiagnostic('live_buses.refresh.failed', {
+            stop: stopName(selectedStop),
+            error,
+          });
           setLiveBusError(
             error instanceof Error ? error.message : 'リアルタイム運行情報を取得できませんでした',
           );
@@ -543,6 +614,16 @@ export default function App() {
         : [],
     [selectedStop, selectedStopPoleIds, serviceDate, stopNamesByPoleId, timetables],
   );
+  const timetableMinuteTimestamp = Math.floor(now.getTime() / 60_000) * 60_000;
+  const timetableNow = useMemo(
+    () => new Date(timetableMinuteTimestamp),
+    [timetableMinuteTimestamp],
+  );
+  const liveAnalysisTimestamp = Math.floor(now.getTime() / 30_000) * 30_000;
+  const liveAnalysisNow = useMemo(
+    () => new Date(liveAnalysisTimestamp),
+    [liveAnalysisTimestamp],
+  );
   const timetableDiagnostics = useMemo(() => {
     let timetableObjects = 0;
     let departureTimes = 0;
@@ -579,7 +660,7 @@ export default function App() {
         ? analyzeLiveArrivals(liveBuses, timetables, {
             stopIds: selectedStopPoleIds,
             stopNames: stopNamesByPoleId,
-            now,
+            now: liveAnalysisNow,
           })
         : {
             predictions: [],
@@ -592,7 +673,15 @@ export default function App() {
               excludedTerminals: 0,
             },
           },
-    [isCurrentCalendar, liveBuses, now, selectedStop, selectedStopPoleIds, stopNamesByPoleId, timetables],
+    [
+      isCurrentCalendar,
+      liveAnalysisNow,
+      liveBuses,
+      selectedStop,
+      selectedStopPoleIds,
+      stopNamesByPoleId,
+      timetables,
+    ],
   );
   const liveArrivalPredictions = liveArrivalAnalysis.predictions;
   const filteredLiveArrivals = useMemo(
@@ -603,7 +692,7 @@ export default function App() {
     if (filteredLiveArrivals.length >= 3) return [];
     const candidates = getUpcomingTimetableDepartures(
       filteredDepartures,
-      now,
+      timetableNow,
       filteredDepartures.length,
     );
     const supplements: Departure[] = [];
@@ -622,17 +711,20 @@ export default function App() {
       if (filteredLiveArrivals.length + supplements.length >= 3) break;
     }
     return supplements;
-  }, [filteredDepartures, filteredLiveArrivals, now]);
+  }, [filteredDepartures, filteredLiveArrivals, timetableMinuteTimestamp]);
   const showingTimetableSupplement =
     activeView === 'next' && timetableFallbackDepartures.length > 0;
   const showingTimetableFallback =
     showingTimetableSupplement && filteredLiveArrivals.length === 0;
-  const departures =
-    activeView === 'timetable'
-      ? filteredDepartures
-      : [...filteredLiveArrivals, ...timetableFallbackDepartures].sort(
-          (a, b) => a.departure.getTime() - b.departure.getTime(),
-        );
+  const departures = useMemo(
+    () =>
+      activeView === 'timetable'
+        ? filteredDepartures
+        : [...filteredLiveArrivals, ...timetableFallbackDepartures].sort(
+            (a, b) => a.departure.getTime() - b.departure.getTime(),
+          ),
+    [activeView, filteredDepartures, filteredLiveArrivals, timetableFallbackDepartures],
+  );
   const liveDepartureCount =
     activeView === 'next'
       ? departures.filter((departure) => Boolean(departure.liveObservedAt)).length
@@ -647,18 +739,18 @@ export default function App() {
     if (timetableHourGroups.length === 0) return -1;
     const currentHourIndex = timetableHourGroups.findIndex(
       (group) =>
-        group.date.getFullYear() === now.getFullYear() &&
-        group.date.getMonth() === now.getMonth() &&
-        group.date.getDate() === now.getDate() &&
-        group.hour === now.getHours(),
+        group.date.getFullYear() === timetableNow.getFullYear() &&
+        group.date.getMonth() === timetableNow.getMonth() &&
+        group.date.getDate() === timetableNow.getDate() &&
+        group.hour === timetableNow.getHours(),
     );
     if (currentHourIndex >= 0) return currentHourIndex;
 
     const nextDepartureIndex = timetableHourGroups.findIndex((group) =>
-      group.departures.some((departure) => departure.departure >= now),
+      group.departures.some((departure) => departure.departure >= timetableNow),
     );
     return nextDepartureIndex >= 0 ? nextDepartureIndex : timetableHourGroups.length - 1;
-  }, [now, timetableHourGroups]);
+  }, [timetableHourGroups, timetableNow]);
   const timetableLegend = useMemo(() => {
     const services = new Map<
       string,
@@ -739,7 +831,6 @@ export default function App() {
     selectedRouteKey,
     selectedStop,
   ]);
-  const nextDeparture = filteredLiveArrivals[0];
   const selectedChoice = timetableChoices.find((choice) => choice.key === selectedRouteKey);
   const selectedDestination = getDestinationFromChoiceKey(selectedRouteKey);
   const selectedDirectionGroup = timetableDirectionGroups.find(
@@ -767,6 +858,7 @@ export default function App() {
   }, []);
 
   const showStop = useCallback((stop: BusStopGroup) => {
+    recordDiagnostic('stop.opened', { stop: stopName(stop) });
     setSelectedCalendar(getCalendarForDate(new Date()));
     setSelectedRouteKey('all');
     setSelectedView('next');
@@ -790,40 +882,269 @@ export default function App() {
       setSelectedRouteKey('all');
       setSelectedView('timetable');
       setSelectedDeparture(null);
+      recordDiagnostic('timetable.stop_selected', { stop: stopName(stop) });
       setSelectedStop(stop);
     },
     [serviceCalendar, stopGroups],
   );
 
-  const startOrUpdateLiveActivity = useCallback(async () => {
-    if (!selectedStop || !nextDeparture) return;
+  const startOrUpdateLiveActivity = useCallback(async (departure: Departure) => {
+    if (!selectedStop) return;
     try {
+      const departureTime = departure.departure.getTime();
+      const followingLiveDepartures = filteredLiveArrivals.filter(
+        (candidate) =>
+          candidate.departure.getTime() > departureTime + 1_000 &&
+          !isRealtimeScheduleDuplicate(candidate, departure),
+      );
+      const followingTimetableDepartures = getUpcomingTimetableDepartures(
+        filteredDepartures,
+        departure.departure,
+        24,
+      ).filter(
+        (candidate) =>
+          candidate.departure.getTime() > departureTime + 1_000 &&
+          !isRealtimeScheduleDuplicate(departure, candidate) &&
+          !followingLiveDepartures.some((prediction) =>
+            isDuplicateTimetablePrediction(prediction, candidate),
+          ),
+      );
+      const followingDepartures = [...followingLiveDepartures, ...followingTimetableDepartures]
+        .sort((left, right) => left.departure.getTime() - right.departure.getTime())
+        .filter((candidate, index, list) => {
+          const firstIndex = list.findIndex(
+            (item) =>
+              item.departure.getTime() === candidate.departure.getTime() &&
+              getDepartureDestination(item) === getDepartureDestination(candidate) &&
+              getDepartureRoute(item) === getDepartureRoute(candidate),
+          );
+          return firstIndex === index;
+        })
+        .slice(0, 7);
+      const trackedDepartures = [departure, ...followingDepartures];
       await LiveActivity.startOrUpdate({
         stopName: stopName(selectedStop),
-        destination: getDepartureDestination(nextDeparture),
-        routeName: getDepartureRoute(nextDeparture),
-        departureTimestamp: nextDeparture.departure.getTime(),
+        departures: trackedDepartures.map((item) => ({
+          destination: getDepartureDestination(item),
+          routeName: getDepartureRoute(item),
+          departureTimestamp: item.departure.getTime(),
+        })),
       });
       setLiveActivityActive(true);
+      setLiveActivityDepartureTimestamp(departureTime);
+      recordDiagnostic('live_activity.started', {
+        stop: stopName(selectedStop),
+        departureTimestamp: departureTime,
+        trackedDepartureCount: trackedDepartures.length,
+      });
     } catch (error) {
+      recordDiagnostic('live_activity.start_failed', { error });
       Alert.alert(
         'ライブアクティビティを開始できません',
         error instanceof Error ? error.message : 'iOS 16.2以降の実機でお試しください。',
       );
     }
-  }, [nextDeparture, selectedStop]);
+  }, [filteredDepartures, filteredLiveArrivals, selectedStop]);
 
   const endLiveActivity = useCallback(async () => {
     try {
       await LiveActivity.end();
       setLiveActivityActive(false);
+      setLiveActivityDepartureTimestamp(null);
+      recordDiagnostic('live_activity.ended');
     } catch (error) {
+      recordDiagnostic('live_activity.end_failed', { error });
       Alert.alert(
         'ライブアクティビティを終了できません',
         error instanceof Error ? error.message : 'もう一度お試しください。',
       );
     }
   }, []);
+
+  const chooseRoute = useCallback(
+    (routeKey: string) => {
+      recordDiagnostic('route.selected', {
+        mode: routeChooserMode,
+        routeKey,
+        unchanged: selectedRouteKey === routeKey,
+        timetableCount: timetables.length,
+        timetableDepartureCount: timetableDepartures.length,
+        liveArrivalCount: liveArrivalPredictions.length,
+      });
+      if (selectedRouteKey !== routeKey) setSelectedRouteKey(routeKey);
+      setRouteChooserVisible(false);
+    },
+    [
+      liveArrivalPredictions.length,
+      routeChooserMode,
+      selectedRouteKey,
+      timetableDepartures.length,
+      timetables.length,
+    ],
+  );
+
+  const shareDiagnosticLogs = useCallback(async () => {
+    try {
+      recordDiagnostic('diagnostics.export.requested');
+      const message = await exportDiagnosticLog();
+      await Share.share({
+        title: '西武バスアプリ診断ログ',
+        message,
+      });
+      recordDiagnostic('diagnostics.export.completed', { characters: message.length });
+    } catch (error) {
+      recordDiagnostic('diagnostics.export_failed', { error });
+      Alert.alert(
+        '診断ログを共有できません',
+        error instanceof Error ? error.message : 'もう一度お試しください。',
+      );
+    }
+  }, []);
+
+  const goBackFromStopModal = useCallback(() => {
+    if (selectedDeparture) {
+      recordDiagnostic('gesture.back', { screen: 'itinerary' });
+      setSelectedDeparture(null);
+      return;
+    }
+    recordDiagnostic('gesture.back', { screen: 'stop' });
+    setSelectedStop(null);
+  }, [selectedDeparture]);
+
+  const stopModalPanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponderCapture: (_, gesture) => {
+          const horizontalBack =
+            gesture.dx > 12 && gesture.dx > Math.abs(gesture.dy) * 1.25;
+          const verticalDismiss =
+            gesture.dy > 12 &&
+            gesture.dy > Math.abs(gesture.dx) * 1.25;
+          return horizontalBack || verticalDismiss;
+        },
+        onPanResponderMove: (_, gesture) => {
+          if (gesture.dx > 0 && gesture.dx > Math.abs(gesture.dy) * 1.25) {
+            mainModalTranslation.setValue({
+              x: Math.min(gesture.dx, windowWidth),
+              y: 0,
+            });
+          } else if (gesture.dy > 0) {
+            mainModalTranslation.setValue({
+              x: 0,
+              y: Math.min(gesture.dy, mainDismissDistance),
+            });
+          }
+        },
+        onPanResponderRelease: (_, gesture) => {
+          const shouldGoBack =
+            gesture.dx > windowWidth * 0.24 &&
+            gesture.dx > Math.abs(gesture.dy) * 1.25;
+          const shouldDismiss =
+            gesture.dy > mainDismissDistance * 0.45 &&
+            gesture.dy > Math.abs(gesture.dx) * 1.25;
+          if (shouldGoBack || shouldDismiss) {
+            const toValue = shouldGoBack
+              ? { x: windowWidth, y: 0 }
+              : { x: 0, y: mainDismissDistance };
+            Animated.timing(mainModalTranslation, {
+              toValue,
+              duration: 180,
+              useNativeDriver: true,
+            }).start(({ finished }) => {
+              if (!finished) return;
+              mainModalTranslation.setValue({ x: 0, y: 0 });
+              goBackFromStopModal();
+            });
+            return;
+          }
+          Animated.spring(mainModalTranslation, {
+            toValue: { x: 0, y: 0 },
+            useNativeDriver: true,
+            speed: 20,
+            bounciness: 3,
+          }).start();
+        },
+        onPanResponderTerminate: () => {
+          Animated.spring(mainModalTranslation, {
+            toValue: { x: 0, y: 0 },
+            useNativeDriver: true,
+            speed: 20,
+            bounciness: 3,
+          }).start();
+        },
+      }),
+    [
+      goBackFromStopModal,
+      mainDismissDistance,
+      mainModalTranslation,
+      windowWidth,
+    ],
+  );
+
+  const routeModalPanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponderCapture: (_, gesture) => {
+          const horizontalBack =
+            gesture.dx > 12 && gesture.dx > Math.abs(gesture.dy) * 1.25;
+          const verticalDismiss =
+            gesture.dy > 12 &&
+            gesture.dy > Math.abs(gesture.dx) * 1.25;
+          return horizontalBack || verticalDismiss;
+        },
+        onPanResponderMove: (_, gesture) => {
+          if (gesture.dx > 0 && gesture.dx > Math.abs(gesture.dy) * 1.25) {
+            routeModalTranslation.setValue({
+              x: Math.min(gesture.dx, windowWidth),
+              y: 0,
+            });
+          } else if (gesture.dy > 0) {
+            routeModalTranslation.setValue({
+              x: 0,
+              y: Math.min(gesture.dy, routeDismissDistance),
+            });
+          }
+        },
+        onPanResponderRelease: (_, gesture) => {
+          const shouldClose =
+            (gesture.dx > windowWidth * 0.24 &&
+              gesture.dx > Math.abs(gesture.dy) * 1.25) ||
+            (gesture.dy > routeDismissDistance * 0.45 &&
+              gesture.dy > Math.abs(gesture.dx) * 1.25);
+          if (shouldClose) {
+            Animated.timing(routeModalTranslation, {
+              toValue:
+                gesture.dx > gesture.dy
+                  ? { x: windowWidth, y: 0 }
+                  : { x: 0, y: routeDismissDistance },
+              duration: 180,
+              useNativeDriver: true,
+            }).start(({ finished }) => {
+              if (!finished) return;
+              routeModalTranslation.setValue({ x: 0, y: 0 });
+              setRouteChooserVisible(false);
+              recordDiagnostic('gesture.back', { screen: 'route_chooser' });
+            });
+            return;
+          }
+          Animated.spring(routeModalTranslation, {
+            toValue: { x: 0, y: 0 },
+            useNativeDriver: true,
+            speed: 20,
+            bounciness: 3,
+          }).start();
+        },
+        onPanResponderTerminate: () => {
+          Animated.spring(routeModalTranslation, {
+            toValue: { x: 0, y: 0 },
+            useNativeDriver: true,
+            speed: 20,
+            bounciness: 3,
+          }).start();
+        },
+      }),
+    [routeDismissDistance, routeModalTranslation, windowWidth],
+  );
 
   const renderStop = useCallback(
     ({ item }: { item: BusStopGroup }) => {
@@ -869,10 +1190,52 @@ export default function App() {
     [favorites, location, showStop, toggleFavorite],
   );
 
-  const listHeader = (
+  const departureListNow = activeView === 'timetable' ? timetableNow : now;
+  const renderDepartureItem = useCallback(
+    ({ item }: { item: Departure | TimetableHourGroup }) =>
+      'departures' in item ? (
+        <TimetableHourGroupRow
+          group={item}
+          now={timetableNow}
+          onSelect={setSelectedDeparture}
+          highlightCurrentTime={isCurrentCalendar}
+          nextDeparture={nextScheduledDeparture}
+          colorByService={timetableColorByService}
+        />
+      ) : (
+        <DepartureRow
+          departure={item}
+          now={departureListNow}
+          showCountdown={activeView === 'next' && Boolean(item.liveObservedAt)}
+          isTimetableFallback={activeView === 'next' && !item.liveObservedAt}
+          onPress={() => setSelectedDeparture(item)}
+        />
+      ),
+    [
+      activeView,
+      departureListNow,
+      isCurrentCalendar,
+      nextScheduledDeparture,
+      timetableColorByService,
+      timetableNow,
+    ],
+  );
+
+  const listHeader = useMemo(() => (
     <View>
       <View style={styles.brandRow}>
         <Text style={styles.brandTitle}>バス停</Text>
+        {Platform.OS !== 'web' && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="診断ログを共有"
+            onPress={() => void shareDiagnosticLogs()}
+            hitSlop={8}
+            style={({ pressed }) => [styles.diagnosticsButton, pressed && styles.pressed]}
+          >
+            <Text style={styles.diagnosticsButtonText}>ログ</Text>
+          </Pressable>
+        )}
       </View>
 
       {loadError && stops.length > 0 && (
@@ -934,6 +1297,37 @@ export default function App() {
         {locationMessage && <Text style={styles.locationHint}>{locationMessage}</Text>}
       </View>
     </View>
+  ), [
+    favoriteStops,
+    loadError,
+    loadStops,
+    locationMessage,
+    search,
+    shareDiagnosticLogs,
+    showStop,
+    stops.length,
+  ]);
+  const stopListRefreshControl = useMemo(
+    () => (
+      <RefreshControl
+        colors={[COLORS.green]}
+        onRefresh={refresh}
+        refreshing={refreshing}
+        tintColor={COLORS.green}
+      />
+    ),
+    [refresh, refreshing],
+  );
+  const selectedStopRefreshControl = useMemo(
+    () => (
+      <RefreshControl
+        colors={[COLORS.green]}
+        onRefresh={() => void refreshSelectedStop()}
+        refreshing={refreshingSelectedStop}
+        tintColor={COLORS.green}
+      />
+    ),
+    [refreshSelectedStop, refreshingSelectedStop],
   );
 
   return (
@@ -963,14 +1357,7 @@ export default function App() {
           )
         }
         contentContainerStyle={styles.listContent}
-        refreshControl={
-          <RefreshControl
-            colors={[COLORS.green]}
-            onRefresh={refresh}
-            refreshing={refreshing}
-            tintColor={COLORS.green}
-          />
-        }
+        refreshControl={stopListRefreshControl}
         initialNumToRender={12}
         maxToRenderPerBatch={12}
         windowSize={7}
@@ -978,28 +1365,27 @@ export default function App() {
       />
       <Modal
         animationType="slide"
-        onRequestClose={() => {
-          if (selectedDeparture) {
-            setSelectedDeparture(null);
-          } else {
-            setSelectedStop(null);
-          }
-        }}
+        onRequestClose={goBackFromStopModal}
         presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
         visible={selectedStop !== null}
       >
         <SafeAreaView style={styles.modalSafeArea}>
+          <Animated.View
+            {...stopModalPanResponder.panHandlers}
+            onLayout={({ nativeEvent }) => {
+              const height = nativeEvent.layout.height;
+              setMainModalHeight((current) => (current === height ? current : height));
+            }}
+            style={[
+              styles.modalAnimatedContent,
+              { transform: mainModalTranslation.getTranslateTransform() },
+            ]}
+          >
           <View style={styles.modalHeader}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={selectedDeparture ? '時刻表に戻る' : '閉じる'}
-              onPress={() => {
-                if (selectedDeparture) {
-                  setSelectedDeparture(null);
-                } else {
-                  setSelectedStop(null);
-                }
-              }}
+              onPress={goBackFromStopModal}
             >
               <Text style={styles.modalClose}>{selectedDeparture ? '戻る' : '閉じる'}</Text>
             </Pressable>
@@ -1018,6 +1404,11 @@ export default function App() {
               selectedStopName={selectedStop ? stopName(selectedStop) : ''}
               stopNames={stopNamesByPoleId}
               onSelectStop={showStopTimetable}
+              canTrack={Platform.OS === 'ios' && LiveActivity.isAvailable && isCurrentCalendar}
+              isTracked={
+                selectedDeparture?.departure.getTime() === liveActivityDepartureTimestamp
+              }
+              onTrackDeparture={(departure) => void startOrUpdateLiveActivity(departure)}
             />
           ) : selectedStop && (
             <FlatList<Departure | TimetableHourGroup>
@@ -1042,14 +1433,7 @@ export default function App() {
                   });
                 });
               }}
-              refreshControl={
-                <RefreshControl
-                  colors={[COLORS.green]}
-                  onRefresh={() => void refreshSelectedStop()}
-                  refreshing={refreshingSelectedStop}
-                  tintColor={COLORS.green}
-                />
-              }
+              refreshControl={selectedStopRefreshControl}
               ListHeaderComponent={
                 <View>
                   <View style={styles.calendarSelector}>
@@ -1061,6 +1445,9 @@ export default function App() {
                           accessibilityState={{ selected }}
                           key={option.calendar}
                           onPress={() => {
+                            recordDiagnostic('calendar.selected', {
+                              calendar: option.calendar,
+                            });
                             setSelectedCalendar(option.calendar);
                             setSelectedRouteKey('all');
                             setSelectedView(
@@ -1088,7 +1475,14 @@ export default function App() {
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel="行き先・系統を変更"
-                      onPress={() => setRouteChooserVisible(true)}
+                      onPress={() => {
+                        routeModalTranslation.setValue({ x: 0, y: 0 });
+                        setRouteChooserVisible(true);
+                        recordDiagnostic('route_chooser.opened', {
+                          stop: stopName(selectedStop),
+                          routeCount: timetableChoices.length,
+                        });
+                      }}
                       style={styles.routeChooserSelection}
                     >
                       <View style={styles.routeChooserSelectionText}>
@@ -1254,45 +1648,27 @@ export default function App() {
                   )}
                 </View>
               }
-              renderItem={({ item }) =>
-                'departures' in item ? (
-                  <TimetableHourGroupRow
-                    group={item}
-                    now={now}
-                    onSelect={setSelectedDeparture}
-                    highlightCurrentTime={isCurrentCalendar}
-                    nextDeparture={nextScheduledDeparture}
-                    colorByService={timetableColorByService}
-                  />
-                ) : (
-                  <DepartureRow
-                    departure={item}
-                    now={now}
-                    showCountdown={activeView === 'next' && Boolean(item.liveObservedAt)}
-                    isTimetableFallback={activeView === 'next' && !item.liveObservedAt}
-                    onPress={() => setSelectedDeparture(item)}
-                  />
-                )
-              }
+              renderItem={renderDepartureItem}
               ListFooterComponent={
                 activeView === 'next' &&
-                nextDeparture &&
+                departures[0] &&
                 Platform.OS === 'ios' &&
                 LiveActivity.isAvailable ? (
                   <View style={styles.liveActions}>
                     <Pressable
-                      disabled={!nextDeparture || !isCurrentCalendar}
-                      onPress={() => void startOrUpdateLiveActivity()}
+                      disabled={!departures[0] || !isCurrentCalendar}
+                      onPress={() => departures[0] && void startOrUpdateLiveActivity(departures[0])}
                       style={({ pressed }) => [
                         styles.liveStartButton,
-                        (!nextDeparture || !isCurrentCalendar) && styles.buttonDisabled,
+                        (!departures[0] || !isCurrentCalendar) && styles.buttonDisabled,
                         pressed && styles.pressed,
                       ]}
                     >
                       <Text style={styles.liveStartText}>
-                        {liveActivityActive
-                          ? '◉  ライブアクティビティを更新'
-                          : '◉  ライブアクティビティで表示'}
+                        {liveActivityActive &&
+                        liveActivityDepartureTimestamp === departures[0].departure.getTime()
+                          ? '◉  追跡を更新'
+                          : '◉  次のバスを追跡'}
                       </Text>
                     </Pressable>
                     {liveActivityActive && (
@@ -1305,19 +1681,37 @@ export default function App() {
               }
             />
           )}
+          </Animated.View>
         </SafeAreaView>
       </Modal>
       <Modal
         animationType="slide"
-        onRequestClose={() => setRouteChooserVisible(false)}
+        onRequestClose={() => {
+          setRouteChooserVisible(false);
+          recordDiagnostic('route_chooser.closed');
+        }}
         presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
         visible={routeChooserVisible}
       >
         <SafeAreaView style={styles.modalSafeArea}>
+          <Animated.View
+            {...routeModalPanResponder.panHandlers}
+            onLayout={({ nativeEvent }) => {
+              const height = nativeEvent.layout.height;
+              setRouteModalHeight((current) => (current === height ? current : height));
+            }}
+            style={[
+              styles.modalAnimatedContent,
+              { transform: routeModalTranslation.getTranslateTransform() },
+            ]}
+          >
           <View style={styles.modalHeader}>
             <Pressable
               accessibilityRole="button"
-              onPress={() => setRouteChooserVisible(false)}
+              onPress={() => {
+                setRouteChooserVisible(false);
+                recordDiagnostic('route_chooser.closed');
+              }}
             >
               <Text style={styles.modalClose}>閉じる</Text>
             </Pressable>
@@ -1334,7 +1728,10 @@ export default function App() {
                   <Pressable
                     accessibilityRole="button"
                     accessibilityState={{ selected: routeChooserMode === 'direction' }}
-                    onPress={() => setRouteChooserMode('direction')}
+                    onPress={() => {
+                      setRouteChooserMode('direction');
+                      recordDiagnostic('route_chooser.mode_selected', { mode: 'direction' });
+                    }}
                     style={[
                       styles.routeChooserModeButton,
                       routeChooserMode === 'direction' && styles.routeChooserModeButtonSelected,
@@ -1352,7 +1749,10 @@ export default function App() {
                   <Pressable
                     accessibilityRole="button"
                     accessibilityState={{ selected: routeChooserMode === 'route' }}
-                    onPress={() => setRouteChooserMode('route')}
+                    onPress={() => {
+                      setRouteChooserMode('route');
+                      recordDiagnostic('route_chooser.mode_selected', { mode: 'route' });
+                    }}
                     style={[
                       styles.routeChooserModeButton,
                       routeChooserMode === 'route' && styles.routeChooserModeButtonSelected,
@@ -1371,10 +1771,7 @@ export default function App() {
                 <Pressable
                   accessibilityRole="button"
                   accessibilityState={{ selected: selectedRouteKey === 'all' }}
-                  onPress={() => {
-                    setSelectedRouteKey('all');
-                    setRouteChooserVisible(false);
-                  }}
+                  onPress={() => chooseRoute('all')}
                   style={[
                     styles.allRoutesOption,
                     selectedRouteKey === 'all' && styles.routeOptionSelected,
@@ -1396,10 +1793,7 @@ export default function App() {
                 <Pressable
                   accessibilityRole="button"
                   accessibilityState={{ selected }}
-                  onPress={() => {
-                    setSelectedRouteKey(item.key);
-                    setRouteChooserVisible(false);
-                  }}
+                  onPress={() => chooseRoute(item.key)}
                   style={[
                     styles.routeOption,
                     isDirectionGroup && styles.routeDirectionOption,
@@ -1428,6 +1822,7 @@ export default function App() {
               ) : undefined
             }
           />
+          </Animated.View>
         </SafeAreaView>
       </Modal>
     </SafeAreaView>
@@ -1493,11 +1888,24 @@ function DepartureRow({
         </Text>
       </View>
       {showCountdown && (
-        <Text style={styles.countdown}>
-          {formatCountdown(departure.departure.getTime() - now.getTime())}
-        </Text>
+        <LiveCountdown departureTimestamp={departure.departure.getTime()} />
       )}
     </Pressable>
+  );
+}
+
+function LiveCountdown({ departureTimestamp }: { departureTimestamp: number }) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  return (
+    <Text style={styles.countdown}>
+      {formatCountdown(departureTimestamp - now)}
+    </Text>
   );
 }
 
@@ -1589,11 +1997,17 @@ function ItineraryDetails({
   selectedStopName,
   stopNames,
   onSelectStop,
+  canTrack,
+  isTracked,
+  onTrackDeparture,
 }: {
   departure: Departure;
   selectedStopName: string;
   stopNames: ReadonlyMap<string, string>;
   onSelectStop: (stopId: string) => void;
+  canTrack: boolean;
+  isTracked: boolean;
+  onTrackDeparture: (departure: Departure) => void;
 }) {
   const itineraryListRef = useRef<FlatList<ItineraryStop> | null>(null);
   const itinerary = useMemo(
@@ -1646,10 +2060,27 @@ function ItineraryDetails({
             {selectedStopName} ・ {route}
           </Text>
           <View style={styles.itineraryMetaRow}>
-            <Text style={styles.itinerarySummaryTime}>{predictedAt}</Text>
-            <Text style={styles.itineraryMetaLabel}>
-              {departure.liveObservedAt ? '予測' : '時刻表'}
-            </Text>
+            <View style={styles.itineraryTimeMeta}>
+              <Text style={styles.itinerarySummaryTime}>{predictedAt}</Text>
+              <Text style={styles.itineraryMetaLabel}>
+                {departure.liveObservedAt ? '予測' : '時刻表'}
+              </Text>
+            </View>
+            {canTrack && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="この便をライブアクティビティで追跡"
+                onPress={() => onTrackDeparture(departure)}
+                style={({ pressed }) => [
+                  styles.itineraryTrackButton,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={styles.itineraryTrackText}>
+                  {isTracked ? '◉ 追跡中' : '◉ 追跡'}
+                </Text>
+              </Pressable>
+            )}
           </View>
         </View>
       }
@@ -1691,8 +2122,21 @@ function ItineraryDetails({
 const styles = StyleSheet.create({
   safeArea: { flex: 1, backgroundColor: COLORS.white },
   listContent: { paddingHorizontal: 18, paddingBottom: 28 },
-  brandRow: { paddingTop: 10, paddingBottom: 12 },
+  brandRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: 10,
+    paddingBottom: 12,
+  },
   brandTitle: { color: COLORS.ink, fontSize: 23, fontWeight: '800' },
+  diagnosticsButton: {
+    minWidth: 48,
+    minHeight: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  diagnosticsButtonText: { color: COLORS.muted, fontSize: 12, fontWeight: '700' },
   sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1777,6 +2221,7 @@ const styles = StyleSheet.create({
   },
   retryText: { color: COLORS.green, fontWeight: '700', fontSize: 12 },
   modalSafeArea: { flex: 1, backgroundColor: COLORS.white },
+  modalAnimatedContent: { flex: 1 },
   modalHeader: {
     minHeight: 52,
     alignItems: 'center',
@@ -1935,8 +2380,10 @@ const styles = StyleSheet.create({
   itineraryMetaRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
     marginTop: 8,
   },
+  itineraryTimeMeta: { flexDirection: 'row', alignItems: 'center' },
   itinerarySummaryTime: {
     color: COLORS.green,
     fontSize: 18,
@@ -1944,6 +2391,14 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   itineraryMetaLabel: { color: COLORS.muted, fontSize: 10, marginLeft: 7 },
+  itineraryTrackButton: {
+    minHeight: 38,
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+    borderRadius: 19,
+    backgroundColor: '#FFF2D0',
+  },
+  itineraryTrackText: { color: '#76500A', fontSize: 12, fontWeight: '800' },
   itineraryRow: {
     minHeight: 58,
     flexDirection: 'row',

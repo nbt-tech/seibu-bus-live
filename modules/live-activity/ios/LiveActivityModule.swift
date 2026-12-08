@@ -2,11 +2,22 @@ import ActivityKit
 import ExpoModulesCore
 import Foundation
 
+private struct LiveActivityDepartureInput: Decodable {
+  let destination: String
+  let routeName: String
+  let departureTimestamp: Double
+}
+
 struct BusActivityAttributes: ActivityAttributes {
-  struct ContentState: Codable, Hashable {
+  struct TrackedDeparture: Codable, Hashable {
     var destination: String
     var routeName: String
     var departureDate: Date
+  }
+
+  struct ContentState: Codable, Hashable {
+    var departures: [TrackedDeparture]
+    var trackingStartedAt: Date
   }
 
   var stopName: String
@@ -24,7 +35,7 @@ public final class LiveActivityModule: Module {
     }
 
     AsyncFunction("startOrUpdate") {
-      (stopName: String, destination: String, routeName: String, departureTimestamp: Double) async throws -> String in
+      (stopName: String, departuresJson: String) async throws -> String in
       guard #available(iOS 16.2, *) else {
         throw NSError(
           domain: "LiveActivity",
@@ -40,12 +51,46 @@ public final class LiveActivityModule: Module {
         )
       }
 
+      guard let data = departuresJson.data(using: .utf8) else {
+        throw NSError(
+          domain: "LiveActivity",
+          code: 3,
+          userInfo: [NSLocalizedDescriptionKey: "追跡するバス情報を読み取れませんでした。"]
+        )
+      }
+      let inputs: [LiveActivityDepartureInput]
+      do {
+        inputs = try JSONDecoder().decode([LiveActivityDepartureInput].self, from: data)
+      } catch {
+        throw NSError(
+          domain: "LiveActivity",
+          code: 4,
+          userInfo: [NSLocalizedDescriptionKey: "追跡するバス情報の形式が正しくありません。"]
+        )
+      }
+      guard !inputs.isEmpty else {
+        throw NSError(
+          domain: "LiveActivity",
+          code: 5,
+          userInfo: [NSLocalizedDescriptionKey: "追跡するバスがありません。"]
+        )
+      }
+
       let state = BusActivityAttributes.ContentState(
-        destination: destination,
-        routeName: routeName,
-        departureDate: Date(timeIntervalSince1970: departureTimestamp / 1000)
+        departures: inputs.prefix(8).map {
+          BusActivityAttributes.TrackedDeparture(
+            destination: String($0.destination.prefix(40)),
+            routeName: String($0.routeName.prefix(24)),
+            departureDate: Date(timeIntervalSince1970: $0.departureTimestamp / 1000)
+          )
+        },
+        trackingStartedAt: Date()
       )
-      let content = ActivityContent(state: state, staleDate: state.departureDate.addingTimeInterval(60))
+      let lastDeparture = state.departures.last?.departureDate ?? Date()
+      let content = ActivityContent(
+        state: state,
+        staleDate: lastDeparture.addingTimeInterval(60)
+      )
       let existingActivities = Activity<BusActivityAttributes>.activities
       if let activity = existingActivities.first(where: { $0.attributes.stopName == stopName }) {
         await activity.update(content)
