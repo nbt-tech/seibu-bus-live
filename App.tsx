@@ -261,11 +261,7 @@ export default function App() {
   >(null);
   const mainModalTranslation = useRef(new Animated.ValueXY()).current;
   const routeModalTranslation = useRef(new Animated.ValueXY()).current;
-  const [mainModalHeight, setMainModalHeight] = useState(0);
-  const [routeModalHeight, setRouteModalHeight] = useState(0);
-  const { width: windowWidth, height: windowHeight } = Dimensions.get('window');
-  const mainDismissDistance = mainModalHeight || windowHeight;
-  const routeDismissDistance = routeModalHeight || windowHeight;
+  const { width: windowWidth } = Dimensions.get('window');
   const serviceCalendar = getCalendarForDate(now);
   const isCurrentCalendar = selectedCalendar === serviceCalendar;
   const activeView = isCurrentCalendar ? selectedView : 'timetable';
@@ -1157,6 +1153,12 @@ export default function App() {
   }, []);
 
   const goBackFromStopModal = useCallback(() => {
+    if (routeChooserOpenRef.current) {
+      routeChooserOpenRef.current = false;
+      setRouteChooserVisible(false);
+      recordDiagnostic('route_chooser.closed');
+      return;
+    }
     if (selectedDeparture) {
       recordDiagnostic('gesture.back', { screen: 'itinerary' });
       setSelectedDeparture(null);
@@ -1169,40 +1171,27 @@ export default function App() {
   const stopModalPanResponder = useMemo(
     () =>
       PanResponder.create({
-        onMoveShouldSetPanResponderCapture: (_, gesture) => {
-          const horizontalBack =
-            gesture.dx > 12 && gesture.dx > Math.abs(gesture.dy) * 1.25;
-          const verticalDismiss =
-            gesture.dy > 12 &&
-            gesture.dy > Math.abs(gesture.dx) * 1.25;
-          return horizontalBack || verticalDismiss;
+        onMoveShouldSetPanResponder: (_, gesture) => {
+          return (
+            gesture.x0 < 16 &&
+            gesture.dx > 12 &&
+            gesture.dx > Math.abs(gesture.dy) * 1.25
+          );
         },
         onPanResponderMove: (_, gesture) => {
-          if (gesture.dx > 0 && gesture.dx > Math.abs(gesture.dy) * 1.25) {
-            mainModalTranslation.setValue({
-              x: Math.min(gesture.dx, windowWidth),
-              y: 0,
-            });
-          } else if (gesture.dy > 0) {
-            mainModalTranslation.setValue({
-              x: 0,
-              y: Math.min(gesture.dy, mainDismissDistance),
-            });
-          }
+          mainModalTranslation.setValue({
+            x: Math.min(gesture.dx, windowWidth),
+            y: 0,
+          });
         },
         onPanResponderRelease: (_, gesture) => {
           const shouldGoBack =
+            gesture.x0 < 16 &&
             gesture.dx > windowWidth * 0.24 &&
             gesture.dx > Math.abs(gesture.dy) * 1.25;
-          const shouldDismiss =
-            gesture.dy > mainDismissDistance * 0.45 &&
-            gesture.dy > Math.abs(gesture.dx) * 1.25;
-          if (shouldGoBack || shouldDismiss) {
-            const toValue = shouldGoBack
-              ? { x: windowWidth, y: 0 }
-              : { x: 0, y: mainDismissDistance };
+          if (shouldGoBack) {
             Animated.timing(mainModalTranslation, {
-              toValue,
+              toValue: { x: windowWidth, y: 0 },
               duration: 180,
               useNativeDriver: true,
             }).start(({ finished }) => {
@@ -1230,7 +1219,6 @@ export default function App() {
       }),
     [
       goBackFromStopModal,
-      mainDismissDistance,
       mainModalTranslation,
       windowWidth,
     ],
@@ -1239,39 +1227,27 @@ export default function App() {
   const routeModalPanResponder = useMemo(
     () =>
       PanResponder.create({
-        onMoveShouldSetPanResponderCapture: (_, gesture) => {
-          const horizontalBack =
-            gesture.dx > 12 && gesture.dx > Math.abs(gesture.dy) * 1.25;
-          const verticalDismiss =
-            gesture.dy > 12 &&
-            gesture.dy > Math.abs(gesture.dx) * 1.25;
-          return horizontalBack || verticalDismiss;
+        onMoveShouldSetPanResponder: (_, gesture) => {
+          return (
+            gesture.x0 < 16 &&
+            gesture.dx > 12 &&
+            gesture.dx > Math.abs(gesture.dy) * 1.25
+          );
         },
         onPanResponderMove: (_, gesture) => {
-          if (gesture.dx > 0 && gesture.dx > Math.abs(gesture.dy) * 1.25) {
-            routeModalTranslation.setValue({
-              x: Math.min(gesture.dx, windowWidth),
-              y: 0,
-            });
-          } else if (gesture.dy > 0) {
-            routeModalTranslation.setValue({
-              x: 0,
-              y: Math.min(gesture.dy, routeDismissDistance),
-            });
-          }
+          routeModalTranslation.setValue({
+            x: Math.min(gesture.dx, windowWidth),
+            y: 0,
+          });
         },
         onPanResponderRelease: (_, gesture) => {
           const shouldClose =
-            (gesture.dx > windowWidth * 0.24 &&
-              gesture.dx > Math.abs(gesture.dy) * 1.25) ||
-            (gesture.dy > routeDismissDistance * 0.45 &&
-              gesture.dy > Math.abs(gesture.dx) * 1.25);
+            gesture.x0 < 16 &&
+            gesture.dx > windowWidth * 0.24 &&
+            gesture.dx > Math.abs(gesture.dy) * 1.25;
           if (shouldClose) {
             Animated.timing(routeModalTranslation, {
-              toValue:
-                gesture.dx > gesture.dy
-                  ? { x: windowWidth, y: 0 }
-                  : { x: 0, y: routeDismissDistance },
+              toValue: { x: windowWidth, y: 0 },
               duration: 180,
               useNativeDriver: true,
             }).start(({ finished }) => {
@@ -1299,7 +1275,7 @@ export default function App() {
           }).start();
         },
       }),
-    [routeDismissDistance, routeModalTranslation, windowWidth],
+    [routeModalTranslation, windowWidth],
   );
 
   const renderStop = useCallback(
@@ -1521,6 +1497,7 @@ export default function App() {
       />
       <Modal
         animationType="slide"
+        allowSwipeDismissal={Platform.OS === 'ios'}
         onRequestClose={goBackFromStopModal}
         presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
         visible={selectedStop !== null}
@@ -1528,10 +1505,6 @@ export default function App() {
         <SafeAreaView style={styles.modalSafeArea}>
           <Animated.View
             {...stopModalPanResponder.panHandlers}
-            onLayout={({ nativeEvent }) => {
-              const height = nativeEvent.layout.height;
-              setMainModalHeight((current) => (current === height ? current : height));
-            }}
             style={[
               styles.modalAnimatedContent,
               { transform: mainModalTranslation.getTranslateTransform() },
@@ -1850,25 +1823,10 @@ export default function App() {
             />
           )}
           </Animated.View>
-        </SafeAreaView>
-      </Modal>
-      <Modal
-        animationType="slide"
-        onRequestClose={() => {
-          routeChooserOpenRef.current = false;
-          setRouteChooserVisible(false);
-          recordDiagnostic('route_chooser.closed');
-        }}
-        presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
-        visible={routeChooserVisible}
-      >
-        <SafeAreaView style={styles.modalSafeArea}>
+          {routeChooserVisible && (
+            <SafeAreaView style={[styles.modalSafeArea, styles.routeChooserOverlay]}>
           <Animated.View
             {...routeModalPanResponder.panHandlers}
-            onLayout={({ nativeEvent }) => {
-              const height = nativeEvent.layout.height;
-              setRouteModalHeight((current) => (current === height ? current : height));
-            }}
             style={[
               styles.modalAnimatedContent,
               { transform: routeModalTranslation.getTranslateTransform() },
@@ -1993,6 +1951,8 @@ export default function App() {
             }
           />
           </Animated.View>
+            </SafeAreaView>
+          )}
         </SafeAreaView>
       </Modal>
     </SafeAreaView>
@@ -2392,6 +2352,16 @@ const styles = StyleSheet.create({
   retryText: { color: COLORS.green, fontWeight: '700', fontSize: 12 },
   modalSafeArea: { flex: 1, backgroundColor: COLORS.white },
   modalAnimatedContent: { flex: 1 },
+  routeChooserOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: COLORS.white,
+    zIndex: 2,
+    elevation: 2,
+  },
   modalHeader: {
     minHeight: 52,
     alignItems: 'center',
